@@ -10,12 +10,14 @@ import tempfile
 import uuid
 import zipfile
 import os
+import secrets
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,14 +30,49 @@ from services.openai_reader import ReaderNotConfigured, read_image
 
 DB = BASE / "controle_caixa.db"
 load_dotenv(BASE / ".env")
-UPLOADS = BASE / "uploads"
+UPLOADS = Path(os.getenv("UPLOADS_DIR", str(BASE / "uploads"))).expanduser()
 UPLOADS.mkdir(exist_ok=True)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 ALLOWED_MOVEMENTS = {"Devolvido", "Trocado", "Remarcado", "Cortesia emitida", "Cortesia devolvida"}
 
 app = FastAPI(title="Controle Inteligente de Caixa", version="2.0.0")
+allowed_origins = [origin.strip().rstrip("/") for origin in os.getenv(
+    "CORS_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000"
+).split(",") if origin.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_methods=["GET", "POST"],
+                   allow_headers=["Content-Type", "Authorization"],
+                   expose_headers=["Content-Disposition"], allow_credentials=False)
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 init_db()
+
+
+@app.middleware("http")
+async def protect_api(request: Request, call_next):
+    if (os.getenv("REQUIRE_AUTH", "false").strip().lower() == "true"
+            and request.url.path.startswith("/api/")
+            and request.url.path not in {"/api/health", "/api/auth/session"}
+            and request.method != "OPTIONS"):
+        expected = os.getenv("APP_ACCESS_TOKEN", "").strip()
+        supplied = request.headers.get("Authorization", "")
+        actual = supplied.removeprefix("Bearer ").strip() if supplied.startswith("Bearer ") else ""
+        if not expected:
+            return JSONResponse({"detail": "Autenticação do servidor não configurada."}, status_code=503)
+        if not actual or not secrets.compare_digest(actual, expected):
+            return JSONResponse({"detail": "Acesso não autorizado."}, status_code=401)
+    return await call_next(request)
+
+
+@app.post("/api/auth/session")
+def validate_session(authorization: str | None = Header(default=None)):
+    if os.getenv("REQUIRE_AUTH", "false").strip().lower() != "true":
+        return {"authenticated": True}
+    expected = os.getenv("APP_ACCESS_TOKEN", "").strip()
+    actual = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else ""
+    if not expected:
+        raise HTTPException(503, "Autenticação do servidor não configurada.")
+    if not actual or not secrets.compare_digest(actual, expected):
+        raise HTTPException(401, "Senha de acesso incorreta.")
+    return {"authenticated": True}
 
 
 class Ticket(BaseModel):
@@ -239,6 +276,29 @@ def document_image(document_id: int):
     if UPLOADS.resolve() not in path.parents or not path.is_file():
         raise HTTPException(404, "Imagem original não encontrada.")
     return FileResponse(path)
+
+
+@app.post("/api/migration/images/{filename}")
+async def migrate_legacy_image(filename: str, request: Request):
+    if Path(filename).name != filename or Path(filename).suffix.lower() not in EXTENSIONS.values():
+        raise HTTPException(400, "Nome ou formato de arquivo inválido.")
+    content = await request.body()
+    if not content or len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "A imagem precisa ter até 15 MB.")
+    try:
+        normalize_image(content)
+    except Exception as exc:
+        raise HTTPException(415, "Imagem inválida.") from exc
+    with database() as con:
+        documents = con.execute("SELECT id FROM documents WHERE filename=?", (filename,)).fetchall()
+        if not documents:
+            raise HTTPException(404, "Não existe documento com esse nome no banco migrado.")
+        destination = UPLOADS / filename
+        destination.write_bytes(content)
+        con.execute("UPDATE documents SET stored_path=? WHERE filename=?", (str(destination), filename))
+        for document in documents:
+            _audit(con, "document", document["id"], "image_migrated")
+    return {"ok": True, "documents": len(documents)}
 
 
 @app.post("/api/documents/{document_id}/cancel")
@@ -496,12 +556,14 @@ def monthly_reports(year: int | None = None):
     if year is not None and not 2000 <= year <= 2200:
         raise HTTPException(422, "Ano fora do intervalo permitido.")
     with database() as con:
-        rows = con.execute("""SELECT substr(movement_date,1,7) AS month,COUNT(*) AS report_count,
+        optional_year_filter = "?::text IS NULL" if database.using_postgres() else "? IS NULL"
+        query = f"""SELECT substr(movement_date,1,7) AS month,COUNT(*) AS report_count,
             SUM(cash) cash,SUM(credit) credit,SUM(debit) debit,SUM(pix) pix,
             SUM(card_total) card_total,SUM(total_sales) total_sales,
             SUM(amount_to_deposit) amount_to_deposit
-            FROM cash_reports WHERE (? IS NULL OR substr(movement_date,1,4)=?)
-            GROUP BY substr(movement_date,1,7) ORDER BY month DESC""", (year, str(year) if year else None)).fetchall()
+            FROM cash_reports WHERE ({optional_year_filter} OR substr(movement_date,1,4)=?)
+            GROUP BY substr(movement_date,1,7) ORDER BY month DESC"""
+        rows = con.execute(query, (year, str(year) if year else None)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -673,8 +735,11 @@ def create_backup():
     archive_path = backup_dir / f"controle_caixa_{stamp}.zip"
     with tempfile.TemporaryDirectory() as tmp:
         db_copy = Path(tmp) / "controle_caixa.db"
-        with closing(sqlite3.connect(DB)) as source, closing(sqlite3.connect(db_copy)) as destination:
-            source.backup(destination)
+        if database.using_postgres():
+            database.export_sqlite_snapshot(db_copy)
+        else:
+            with closing(sqlite3.connect(DB)) as source, closing(sqlite3.connect(db_copy)) as destination:
+                source.backup(destination)
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.write(db_copy, "controle_caixa.db")
             if UPLOADS.exists():
@@ -688,7 +753,7 @@ def create_backup():
 def health():
     with database() as con:
         con.execute("SELECT 1").fetchone()
-    return {"ok": True, "database": DB.name, "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+    return {"ok": True, "database": "PostgreSQL" if database.using_postgres() else DB.name, "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
             "supported_python": ["3.13", "3.15"], "tesseract_available": tesseract_available(),
             "document_reader": os.getenv("DOCUMENT_READER", "openai").strip().lower(),
             "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip())}

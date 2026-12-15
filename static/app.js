@@ -2,7 +2,43 @@ let uploadedName = null;
 let documentId = null;
 let documentType = null;
 let rawOcr = "";
+let previewObjectUrl = null;
 const $ = s => document.querySelector(s);
+const API_BASE_URL = String(window.API_BASE_URL || "").replace(/\/+$/, "");
+const apiUrl = path => `${API_BASE_URL}${path}`;
+const apiFetch = (path, options = {}) => {
+  const headers = {...(options.headers || {})};
+  const token = sessionStorage.getItem("app_access_token");
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return fetch(apiUrl(path), {...options, headers});
+};
+$("#connectionStatus").textContent = API_BASE_URL ? "● Conectado ao servidor online" : "● Servidor local";
+
+if (API_BASE_URL) {
+  const dialog = $("#authDialog");
+  dialog.showModal();
+  $("#authForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    const token = new FormData(event.currentTarget).get("access_token").trim();
+    $("#authStatus").textContent = "Validando acesso…";
+    try {
+      const response = await fetch(apiUrl("/api/auth/session"), {method:"POST",headers:{Authorization:`Bearer ${token}`}});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Não foi possível autenticar");
+      sessionStorage.setItem("app_access_token", token);
+      dialog.close();
+      $("#connectionStatus").textContent = "● Conectado ao servidor online";
+      loadDashboard(); loadReports(); loadDeposits();
+    } catch (error) { $("#authStatus").textContent = error.message; }
+  });
+  const cached = sessionStorage.getItem("app_access_token");
+  if (cached) {
+    fetch(apiUrl("/api/auth/session"), {method:"POST",headers:{Authorization:`Bearer ${cached}`}}).then(response => {
+      if (response.ok) { dialog.close(); loadDashboard(); }
+      else sessionStorage.removeItem("app_access_token");
+    }).catch(() => sessionStorage.removeItem("app_access_token"));
+  }
+}
 const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
 const parseNumber = value => value.includes(",") ? Number(value.replace(/\./g, "").replace(",", ".")) : Number(value);
 
@@ -24,7 +60,7 @@ $("#photo").addEventListener("change", async event => {
   const typeChoice = $("#documentType").value;
   if (typeChoice !== "unknown") form.append("document_type", typeChoice);
   try {
-    const response = await fetch("/api/documents/process", {method:"POST", body:form});
+    const response = await apiFetch("/api/documents/process", {method:"POST", body:form});
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || "Falha no processamento");
     uploadedName = result.filename;
@@ -34,7 +70,11 @@ $("#photo").addEventListener("change", async event => {
     $("#rawOcr").textContent = rawOcr || "Não foi possível reconhecer texto automaticamente.";
     $("#uploadStatus").textContent = `${result.status}\nTipo identificado: ${documentType}. Confira os campos antes de salvar.`;
     $("#documentType").value = documentType;
-    $("#imagePreview").src = result.image_url;
+    const imageResponse = await apiFetch(result.image_url);
+    if (!imageResponse.ok) throw new Error("Não foi possível abrir a imagem original.");
+    if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+    previewObjectUrl = URL.createObjectURL(await imageResponse.blob());
+    $("#imagePreview").src = previewObjectUrl;
     $("#imagePreview").classList.remove("hidden");
     $("#cancelDocument").disabled = false;
     prefillFields(result.extracted || {}, result.confidence || {});
@@ -102,11 +142,11 @@ function switchTab(id) {
 $("#cancelDocument").addEventListener("click", async () => {
   if (!documentId) return;
   try {
-    const response = await fetch(`/api/documents/${documentId}/cancel`, {method:"POST"});
+    const response = await apiFetch(`/api/documents/${documentId}/cancel`, {method:"POST"});
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || "Não foi possível cancelar");
     resetDocument();
-    $("#uploadStatus").textContent = "Documento cancelado. A imagem original foi mantida no armazenamento local.";
+    $("#uploadStatus").textContent = "Documento cancelado. A imagem original foi mantida no armazenamento.";
   } catch (error) { $("#uploadStatus").textContent = error.message; }
 });
 
@@ -136,10 +176,10 @@ $("#reportForm").addEventListener("submit", async event => {
   });
   $("#saveStatus").textContent = "Salvando fechamento confirmado…";
   try {
-    const response = await fetch("/api/reports", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+    const response = await apiFetch("/api/reports", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || "Erro ao salvar");
-    $("#saveStatus").textContent = `Fechamento #${result.id} salvo no banco local.` + (result.possible_duplicate_tickets.length ? ` Atenção: ${result.possible_duplicate_tickets.length} bilhete(s) também aparecem em documentos anteriores; confira a consulta.` : "");
+    $("#saveStatus").textContent = `Fechamento #${result.id} salvo.` + (result.possible_duplicate_tickets.length ? ` Atenção: ${result.possible_duplicate_tickets.length} bilhete(s) também aparecem em documentos anteriores; confira a consulta.` : "");
     form.reset(); $("#tickets").value = ""; $("#otherTotals").value = ""; resetDocument();
   } catch (error) { $("#saveStatus").textContent = "Não foi possível salvar: " + error.message; }
 });
@@ -147,6 +187,8 @@ $("#reportForm").addEventListener("submit", async event => {
 function resetDocument() {
   uploadedName = null; documentId = null; documentType = null; rawOcr = "";
   $("#photo").value = ""; $("#cancelDocument").disabled = true;
+  if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+  previewObjectUrl = null;
   $("#imagePreview").removeAttribute("src"); $("#imagePreview").classList.add("hidden");
   $("#rawOcr").textContent = "Ainda não há texto reconhecido.";
   $("#fieldReview").textContent = "";
@@ -168,7 +210,7 @@ $("#ticketDocumentForm").addEventListener("submit", async event => {
   if (!documentId) { $("#ticketDocStatus").textContent = "Processe primeiro uma imagem de relatório de bilhetes."; return; }
   const tickets = parseTicketLines($("#ticketDocEntries").value, $("#ticketDocType").value);
   try {
-    const response = await fetch("/api/ticket-documents", {method:"POST",headers:{"Content-Type":"application/json"},
+    const response = await apiFetch("/api/ticket-documents", {method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({document_id:documentId,operation_date:$("#ticketDocDate").value,movement_type:$("#ticketDocType").value,tickets})});
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || "Não foi possível confirmar os bilhetes");
@@ -190,7 +232,7 @@ async function loadDashboard() {
   if ($("#dashDepositStatus").value) query.set("deposit_status", $("#dashDepositStatus").value);
   if ($("#dashMovementType").value) query.set("movement_type", $("#dashMovementType").value);
   try {
-    const response = await fetch("/api/dashboard?" + query);
+    const response = await apiFetch("/api/dashboard?" + query);
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || "Erro ao carregar painel");
     const cards = [["Dinheiro",data.cash],["Crédito",data.credit],["Débito",data.debit],["PIX",data.pix],
@@ -211,7 +253,7 @@ async function loadReports() {
   if ($("#historyStart").value) query.set("start_date", $("#historyStart").value);
   if ($("#historyEnd").value) query.set("end_date", $("#historyEnd").value);
   try {
-    const response = await fetch("/api/reports?" + query);
+    const response = await apiFetch("/api/reports?" + query);
     const rows = await response.json();
     if (!response.ok) throw new Error(rows.detail || "Falha ao carregar histórico");
     if (!rows.length) { $("#reports").textContent = "Nenhum fechamento encontrado nesse período."; return; }
@@ -224,7 +266,7 @@ async function loadMonthly() {
   const query = new URLSearchParams();
   if ($("#monthlyYear").value) query.set("year", $("#monthlyYear").value);
   try {
-    const response = await fetch("/api/reports/monthly?" + query); const rows = await response.json();
+    const response = await apiFetch("/api/reports/monthly?" + query); const rows = await response.json();
     if (!response.ok) throw new Error(rows.detail || "Falha ao carregar relatório mensal");
     $("#monthlyReports").innerHTML = rows.length ? `<table><thead><tr><th>Mês</th><th>Fechamentos</th><th>Dinheiro</th><th>Crédito</th><th>Débito</th><th>PIX</th><th>Vendas</th><th>A depositar</th></tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.month)}</td><td>${row.report_count}</td><td>${fmt(row.cash)}</td><td>${fmt(row.credit)}</td><td>${fmt(row.debit)}</td><td>${fmt(row.pix)}</td><td>${fmt(row.total_sales)}</td><td>${fmt(row.amount_to_deposit)}</td></tr>`).join("")}</tbody></table>` : "Nenhum fechamento encontrado.";
   } catch (error) { $("#monthlyReports").textContent = error.message; }
@@ -232,7 +274,7 @@ async function loadMonthly() {
 
 async function loadReportOptions() {
   try {
-    const response = await fetch("/api/reports"); const rows = await response.json();
+    const response = await apiFetch("/api/reports"); const rows = await response.json();
     $("#depositReport").innerHTML = `<option value="">Sem vínculo</option>` + rows.map(row => `<option value="${row.id}">#${row.id} · ${escapeHtml(row.movement_date)} · previsto ${fmt(row.amount_to_deposit)}</option>`).join("");
   } catch (_) { /* Mantém a opção sem vínculo disponível. */ }
 }
@@ -245,7 +287,7 @@ $("#depositForm").addEventListener("submit", async event => {
   data.amount = Number(data.amount);
   data.cash_note_count = data.cash_note_count ? Number(data.cash_note_count) : null;
   try {
-    const response = await fetch("/api/deposits", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+    const response = await apiFetch("/api/deposits", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || "Não foi possível salvar o depósito");
     $("#depositStatus").textContent = `Depósito #${result.id} registrado.`;
@@ -257,7 +299,7 @@ $("#loadDeposits").addEventListener("click", loadDeposits);
 $("#depositFilter").addEventListener("change", loadDeposits);
 async function loadDeposits() {
   try {
-    const response = await fetch("/api/deposits"); const rows = await response.json();
+    const response = await apiFetch("/api/deposits"); const rows = await response.json();
     const status = $("#depositFilter").value;
     const filtered = status ? rows.filter(row => row.reconciliation_status === status) : rows;
     if (!filtered.length) { $("#depositsList").textContent = "Nenhum depósito registrado."; return; }
@@ -270,7 +312,7 @@ $("#ticketSearch").addEventListener("keydown", event => { if (event.key === "Ent
 async function searchTicket() {
   const number = $("#ticketSearch").value.trim(); if (!number) return;
   try {
-    const response = await fetch("/api/tickets/" + encodeURIComponent(number)); const rows = await response.json();
+    const response = await apiFetch("/api/tickets/" + encodeURIComponent(number)); const rows = await response.json();
     if (!response.ok) throw new Error(rows.detail || "Falha na busca");
     $("#ticketResults").innerHTML = rows.length ? rows.map(row => `<div class="result"><b>${escapeHtml(row.ticket_number)}</b> · ${escapeHtml(row.movement_type)}${row.amount == null ? "" : ` · ${fmt(row.amount)}`}<br><span class="muted">${row.report_id ? `Fechamento #${row.report_id}` : "Documento de bilhetes"} · ${escapeHtml(row.movement_date || "Data não identificada")}${row.document_filename ? ` · ${escapeHtml(row.document_filename)}` : ""}${row.related_ticket_number ? ` · relacionado a ${escapeHtml(row.related_ticket_number)}` : ""}</span>${row.observations ? `<p>${escapeHtml(row.observations)}</p>` : ""}</div>`).join("") : "<p class='muted'>Nenhuma movimentação encontrada para esse número.</p>";
   } catch (error) { $("#ticketResults").textContent = error.message; }
@@ -282,17 +324,33 @@ function updateExportLink() {
   if ($("#exportStart").value) query.set("start_date", $("#exportStart").value);
   if ($("#exportEnd").value) query.set("end_date", $("#exportEnd").value);
   const suffix = query.size ? `?${query}` : "";
-  $("#exportCsv").href = "/api/reports/export.csv" + suffix;
-  $("#exportTicketsCsv").href = "/api/tickets/export.csv" + suffix;
-  $("#exportXlsx").href = "/api/reports/export.xlsx" + suffix;
+  $("#exportCsv").href = apiUrl("/api/reports/export.csv" + suffix);
+  $("#exportHistoryCsv").href = apiUrl("/api/reports/export.csv");
+  $("#exportTicketsCsv").href = apiUrl("/api/tickets/export.csv" + suffix);
+  $("#exportXlsx").href = apiUrl("/api/reports/export.xlsx" + suffix);
 }
 $("#exportStart").addEventListener("change", updateExportLink);
 $("#exportEnd").addEventListener("change", updateExportLink);
+for (const selector of ["#exportHistoryCsv", "#exportCsv", "#exportTicketsCsv", "#exportXlsx"]) {
+  $(selector).addEventListener("click", async event => {
+    if (!API_BASE_URL) return;
+    event.preventDefault();
+    const link = event.currentTarget;
+    try {
+      const target = new URL(link.href);
+      const response = await apiFetch(target.pathname + target.search);
+      if (!response.ok) throw new Error("Não foi possível baixar o relatório.");
+      const download = document.createElement("a"); download.href = URL.createObjectURL(await response.blob());
+      download.download = response.headers.get("content-disposition")?.match(/filename=([^;]+)/i)?.[1]?.replaceAll('"', "") || "relatorio";
+      download.click(); setTimeout(() => URL.revokeObjectURL(download.href), 1000);
+    } catch (error) { $("#backupStatus").textContent = error.message; }
+  });
+}
 $("#printReports").addEventListener("click", () => { switchTab("historico"); setTimeout(() => window.print(), 100); });
 $("#createBackup").addEventListener("click", async () => {
   $("#backupStatus").textContent = "Criando cópia do banco e das imagens…";
   try {
-    const response = await fetch("/api/backup", {method:"POST"});
+    const response = await apiFetch("/api/backup", {method:"POST"});
     if (!response.ok) { const message = await response.json(); throw new Error(message.detail || "Falha ao criar backup"); }
     const blob = await response.blob();
     const name = response.headers.get("content-disposition")?.match(/filename=([^;]+)/i)?.[1] || "backup_controle_caixa.zip";
@@ -301,4 +359,5 @@ $("#createBackup").addEventListener("click", async () => {
   } catch (error) { $("#backupStatus").textContent = error.message; }
 });
 
+updateExportLink();
 loadDashboard();

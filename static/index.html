@@ -7,7 +7,8 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<header><div class="brand"> CIC <span>Controle Inteligente de Caixa</span></div><div class="local">● Dados armazenados neste computador</div></header>
+<header><div class="brand"> CIC <span>Controle Inteligente de Caixa</span></div><div class="local" id="connectionStatus">● Conectando ao sistema</div></header>
+<dialog id="authDialog"><form id="authForm"><h2>Acesso ao sistema</h2><p>Informe a senha de acesso definida no servidor.</p><label>Senha<input name="access_token" type="password" autocomplete="current-password" required></label><button class="primary" type="submit">Entrar</button><p id="authStatus" class="status" role="status"></p></form></dialog>
 <main>
 <section class="hero"><div><p class="eyebrow">GESTÃO DE AGÊNCIA</p><h1>Seu caixa, organizado.</h1><p>Registre, confira e acompanhe documentos e movimentações.</p></div><div class="hero-icon">▤</div></section>
 <nav aria-label="Navegação principal">
@@ -21,7 +22,7 @@
 </section>
 
 <section id="novo" class="panel hidden">
-<h2>Processar documento</h2><p class="muted">A imagem original fica guardada localmente. OCR é executado no computador e os campos precisam ser conferidos antes de salvar.</p>
+<h2>Processar documento</h2><p class="muted">A imagem original fica guardada no armazenamento do sistema. Os campos sugeridos precisam ser conferidos antes de salvar.</p>
 <div class="upload-grid"><label class="upload"><span class="upload-icon">＋</span><b>Fotografar ou escolher imagem</b><small>JPG, PNG ou WEBP · até 15 MB</small><input id="photo" type="file" accept="image/*" capture="environment"></label><div><label>Tipo de documento<select id="documentType"><option value="unknown">Detectar automaticamente</option><option value="cash_report">Resumo de caixa (RCA)</option><option value="deposit_receipt">Comprovante de depósito</option><option value="returned_tickets">Bilhetes devolvidos</option><option value="exchanged_tickets">Bilhetes trocados</option><option value="rescheduled_tickets">Bilhetes remarcados</option><option value="courtesies">Cortesias</option></select></label><div id="uploadStatus" class="status">Nenhuma imagem processada.</div><img id="imagePreview" class="preview hidden" alt="Prévia do documento enviado"></div></div>
 <div class="actions"><button type="button" id="cancelDocument" class="secondary" disabled>Cancelar documento</button></div>
 <div id="fieldReview" class="status" aria-live="polite"></div>
@@ -44,9 +45,9 @@
 
 <section id="bilhetes" class="panel hidden"><h2>Confirmar relatório de bilhetes</h2><p class="muted">Processe a imagem na aba “Novo documento”. Os números candidatos ficam em rascunho até você confirmar.</p><form id="ticketDocumentForm"><div class="fields"><label>Data da operação<input id="ticketDocDate" type="date" required></label><label>Tipo padrão<select id="ticketDocType"><option value="Devolvido">Devolvido</option><option value="Trocado">Trocado</option><option value="Remarcado">Remarcado</option><option value="Cortesia emitida">Cortesia emitida</option><option value="Cortesia devolvida">Cortesia devolvida</option></select></label></div><label class="block-label">Um bilhete por linha: número;tipo;valor opcional;número relacionado</label><textarea id="ticketDocEntries" rows="5" placeholder="116414539;Devolvido;75,00;116414538"></textarea><p id="ticketDocStatus" class="status" role="status"></p><div class="actions"><button class="primary" type="submit">Conferi — confirmar bilhetes</button></div></form><hr><h2>Consultar histórico do bilhete</h2><div class="search-row"><input id="ticketSearch" inputmode="numeric" placeholder="Digite o número do bilhete"><button id="searchTicket" class="primary">Pesquisar</button></div><div id="ticketResults"></div></section>
 
-<section id="historico" class="panel hidden"><div class="section-heading"><div><h2>Histórico de caixas</h2><p class="muted">Fechamentos e documentos salvos.</p></div><a class="button-link" href="/api/reports/export.csv">Exportar CSV</a></div><div class="filter-row"><label>De <input id="historyStart" type="date"></label><label>Até <input id="historyEnd" type="date"></label><button id="loadReports" class="secondary">Filtrar</button></div><div id="reports" class="table-wrap">Carregando…</div></section>
+<section id="historico" class="panel hidden"><div class="section-heading"><div><h2>Histórico de caixas</h2><p class="muted">Fechamentos e documentos salvos.</p></div><a id="exportHistoryCsv" class="button-link" href="/api/reports/export.csv">Exportar CSV</a></div><div class="filter-row"><label>De <input id="historyStart" type="date"></label><label>Até <input id="historyEnd" type="date"></label><button id="loadReports" class="secondary">Filtrar</button></div><div id="reports" class="table-wrap">Carregando…</div></section>
 
 <section id="relatorios" class="panel hidden"><h2>Relatórios e backup</h2><p class="muted">Exporte os fechamentos e bilhetes para Excel ou CSV. O backup inclui o banco e as imagens originais.</p><div class="fields"><label>Data inicial<input id="exportStart" type="date"></label><label>Data final<input id="exportEnd" type="date"></label></div><div class="actions"><a id="exportCsv" class="button-link" href="/api/reports/export.csv">Fechamentos CSV</a><a id="exportTicketsCsv" class="button-link" href="/api/tickets/export.csv">Bilhetes CSV</a><a id="exportXlsx" class="button-link" href="/api/reports/export.xlsx">Fechamentos e bilhetes Excel</a><button id="printReports" class="secondary">Imprimir histórico</button><button id="createBackup" class="secondary">Criar e baixar backup</button></div><p id="backupStatus" class="status" role="status"></p><hr><h2>Relatório mensal</h2><div class="filter-row"><label>Ano<input id="monthlyYear" type="number" min="2000" max="2200"></label><button id="loadMonthly" class="secondary">Consultar</button></div><div id="monthlyReports" class="table-wrap"></div></section>
-<footer>Servidor local · Imagens, banco e registros permanecem neste computador.</footer>
-</main><script src="/static/app.js"></script>
+<footer>Sistema de controle de caixa · Acesso pela web.</footer>
+</main><script src="/static/config.js"></script><script src="/static/app.js"></script>
 </body></html>
