@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+controle_caixa.db
+uploads/
+backups/

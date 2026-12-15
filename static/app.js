@@ -1,0 +1,304 @@
+let uploadedName = null;
+let documentId = null;
+let documentType = null;
+let rawOcr = "";
+const $ = s => document.querySelector(s);
+const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+const parseNumber = value => value.includes(",") ? Number(value.replace(/\./g, "").replace(",", ".")) : Number(value);
+
+document.querySelectorAll(".tab").forEach(button => button.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach(item => item.classList.toggle("active", item === button));
+  document.querySelectorAll("main > section.panel").forEach(panel => panel.classList.toggle("hidden", panel.id !== button.dataset.tab));
+  if (button.dataset.tab === "dashboard") loadDashboard();
+  if (button.dataset.tab === "historico") loadReports();
+  if (button.dataset.tab === "depositos") { loadDeposits(); loadReportOptions(); }
+  if (button.dataset.tab === "relatorios") loadMonthly();
+}));
+
+$("#photo").addEventListener("change", async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  $("#uploadStatus").textContent = "Enviando imagem para análise…";
+  const form = new FormData();
+  form.append("file", file);
+  const typeChoice = $("#documentType").value;
+  if (typeChoice !== "unknown") form.append("document_type", typeChoice);
+  try {
+    const response = await fetch("/api/documents/process", {method:"POST", body:form});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Falha no processamento");
+    uploadedName = result.filename;
+    documentId = result.document_id;
+    documentType = result.document_type;
+    rawOcr = result.raw_ocr || "";
+    $("#rawOcr").textContent = rawOcr || "Não foi possível reconhecer texto automaticamente.";
+    $("#uploadStatus").textContent = `${result.status}\nTipo identificado: ${documentType}. Confira os campos antes de salvar.`;
+    $("#documentType").value = documentType;
+    $("#imagePreview").src = result.image_url;
+    $("#imagePreview").classList.remove("hidden");
+    $("#cancelDocument").disabled = false;
+    prefillFields(result.extracted || {}, result.confidence || {});
+    renderFieldReview(result.confidence || {}, result.field_meta || {});
+    if (Array.isArray(result.extracted.ticket_candidates) && result.extracted.ticket_candidates.length) {
+      $("#tickets").value = result.extracted.ticket_candidates.map(ticket => `${ticket.ticket_number};${ticket.movement_type}`).join("\n");
+    }
+    if (documentType === "deposit_receipt") {
+      const depositForm = $("#depositForm");
+      for (const key of ["bank", "deposit_date", "deposit_time", "amount", "authentication_number", "operation_id", "agency_account", "cash_note_count"]) {
+        if (result.extracted[key] !== undefined && depositForm.elements[key]) depositForm.elements[key].value = key === "deposit_date" ? normalizeDateInput(result.extracted[key]) : result.extracted[key];
+      }
+      if (result.document_id) $("#depositDocumentHint").textContent = `Comprovante #${result.document_id} pronto para ser vinculado.`;
+      switchTab("depositos");
+    } else if (["returned_tickets","exchanged_tickets","rescheduled_tickets","courtesies"].includes(documentType)) {
+      const movementTypes = {returned_tickets:"Devolvido",exchanged_tickets:"Trocado",rescheduled_tickets:"Remarcado",courtesies:"Cortesia emitida"};
+      $("#ticketDocType").value = movementTypes[documentType];
+      $("#ticketDocDate").value = result.extracted.movement_date || "";
+      if (Array.isArray(result.extracted.ticket_candidates)) {
+        $("#ticketDocEntries").value = result.extracted.ticket_candidates.map(ticket => `${ticket.ticket_number};${ticket.movement_type}`).join("\n");
+      }
+      switchTab("bilhetes");
+    }
+  } catch (error) {
+    $("#uploadStatus").textContent = "Erro: " + error.message;
+  }
+});
+
+function prefillFields(values, confidence) {
+  const form = $("#reportForm");
+  for (const [key, value] of Object.entries(values)) {
+    const input = form.elements[key];
+    if (!input || value === null || value === undefined) continue;
+    if (input.type === "date") input.value = normalizeDateInput(value);
+    else input.value = value;
+    const conf = confidence[key];
+    if (conf !== null && conf !== undefined && conf < 0.75) input.classList.add("low-confidence");
+    else input.classList.remove("low-confidence");
+  }
+}
+
+function normalizeDateInput(value) {
+  const text = String(value ?? "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  const match = text.match(/^(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})$/);
+  return match ? `${match[3]}-${match[2].padStart(2,"0")}-${match[1].padStart(2,"0")}` : "";
+}
+
+function renderFieldReview(confidence, meta) {
+  const rows = Object.entries(meta).map(([key, info]) => {
+    const score = confidence[key];
+    const label = key.replaceAll("_", " ");
+    if (info.origin === "not_found") return `<li><b>${escapeHtml(label)}</b>: não identificado</li>`;
+    if (score !== undefined && score < 0.75) return `<li><b>${escapeHtml(label)}</b>: baixa confiança (${Math.round(score * 100)}%)${info.evidence ? ` · “${escapeHtml(info.evidence)}”` : ""}</li>`;
+    return info.evidence ? `<li><b>${escapeHtml(label)}</b>: ${escapeHtml(info.origin === "calculated" ? "calculado" : "evidência")}: “${escapeHtml(info.evidence)}”</li>` : "";
+  }).filter(Boolean);
+  $("#fieldReview").innerHTML = rows.length ? `<b>Conferência dos campos:</b><ul>${rows.join("")}</ul>` : "A extração não trouxe evidências por campo. Confira os valores manualmente.";
+}
+
+function switchTab(id) {
+  const button = document.querySelector(`.tab[data-tab="${id}"]`);
+  if (button) button.click();
+}
+
+$("#cancelDocument").addEventListener("click", async () => {
+  if (!documentId) return;
+  try {
+    const response = await fetch(`/api/documents/${documentId}/cancel`, {method:"POST"});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Não foi possível cancelar");
+    resetDocument();
+    $("#uploadStatus").textContent = "Documento cancelado. A imagem original foi mantida no armazenamento local.";
+  } catch (error) { $("#uploadStatus").textContent = error.message; }
+});
+
+$("#reportForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (documentId && documentType === "deposit_receipt") {
+    $("#saveStatus").textContent = "Este é um comprovante. Registre-o na aba Depósitos para vinculá-lo a um fechamento.";
+    return;
+  }
+  const form = event.target;
+  const data = Object.fromEntries(new FormData(form).entries());
+  const numericFields = ["cash","credit","debit","pix","card_total","total_sales","amount_to_deposit","deposit_amount",
+    "tickets_sold_count","tickets_returned_count","tickets_exchanged_count","tickets_rescheduled_count","courtesies_count"];
+  for (const key of numericFields) data[key] = data[key] === "" ? null : Number(data[key]);
+  data.source_image = uploadedName;
+  data.raw_ocr = rawOcr;
+  data.other_totals = Object.fromEntries($("#otherTotals").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
+    const [label, value] = line.split(";").map(part => part.trim());
+    return [label, value ? parseNumber(value) : null];
+  }).filter(([label, value]) => label && Number.isFinite(value)));
+  data.tickets = $("#tickets").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
+    const [ticket_number, movement_type, amount, related_ticket_number] = line.split(";").map(value => value.trim());
+    let parsedAmount = null;
+    if (amount) parsedAmount = parseNumber(amount);
+    return {ticket_number, movement_type:movement_type || "Não classificado", amount:parsedAmount,
+      related_ticket_number:related_ticket_number || null};
+  });
+  $("#saveStatus").textContent = "Salvando fechamento confirmado…";
+  try {
+    const response = await fetch("/api/reports", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Erro ao salvar");
+    $("#saveStatus").textContent = `Fechamento #${result.id} salvo no banco local.` + (result.possible_duplicate_tickets.length ? ` Atenção: ${result.possible_duplicate_tickets.length} bilhete(s) também aparecem em documentos anteriores; confira a consulta.` : "");
+    form.reset(); $("#tickets").value = ""; $("#otherTotals").value = ""; resetDocument();
+  } catch (error) { $("#saveStatus").textContent = "Não foi possível salvar: " + error.message; }
+});
+
+function resetDocument() {
+  uploadedName = null; documentId = null; documentType = null; rawOcr = "";
+  $("#photo").value = ""; $("#cancelDocument").disabled = true;
+  $("#imagePreview").removeAttribute("src"); $("#imagePreview").classList.add("hidden");
+  $("#rawOcr").textContent = "Ainda não há texto reconhecido.";
+  $("#fieldReview").textContent = "";
+  $("#documentType").value = "unknown";
+  $("#depositDocumentHint").textContent = "Nenhum comprovante processado selecionado.";
+}
+
+function parseTicketLines(text, defaultType) {
+  return text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
+    const [ticket_number, movement_type, amount, related_ticket_number] = line.split(";").map(value => value.trim());
+    return {ticket_number, movement_type:movement_type || defaultType,
+      amount:amount ? parseNumber(amount) : null,
+      related_ticket_number:related_ticket_number || null};
+  });
+}
+
+$("#ticketDocumentForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!documentId) { $("#ticketDocStatus").textContent = "Processe primeiro uma imagem de relatório de bilhetes."; return; }
+  const tickets = parseTicketLines($("#ticketDocEntries").value, $("#ticketDocType").value);
+  try {
+    const response = await fetch("/api/ticket-documents", {method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({document_id:documentId,operation_date:$("#ticketDocDate").value,movement_type:$("#ticketDocType").value,tickets})});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Não foi possível confirmar os bilhetes");
+    $("#ticketDocStatus").textContent = `${result.ticket_count} bilhete(s) confirmados.` + (result.possible_duplicates.length ? ` Atenção: ${result.possible_duplicates.length} número(s) também aparecem em registros anteriores.` : "");
+    resetDocument();
+  } catch (error) { $("#ticketDocStatus").textContent = error.message; }
+});
+
+$("#clear").addEventListener("click", () => {
+  $("#reportForm").reset(); $("#tickets").value = ""; $("#otherTotals").value = ""; resetDocument();
+  $("#saveStatus").textContent = "Formulário limpo. Campos reconhecidos devem ser revisados antes do salvamento.";
+});
+
+$("#refreshDash").addEventListener("click", loadDashboard);
+async function loadDashboard() {
+  const query = new URLSearchParams();
+  if ($("#dashStart").value) query.set("start_date", $("#dashStart").value);
+  if ($("#dashEnd").value) query.set("end_date", $("#dashEnd").value);
+  if ($("#dashDepositStatus").value) query.set("deposit_status", $("#dashDepositStatus").value);
+  if ($("#dashMovementType").value) query.set("movement_type", $("#dashMovementType").value);
+  try {
+    const response = await fetch("/api/dashboard?" + query);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "Erro ao carregar painel");
+    const cards = [["Dinheiro",data.cash],["Crédito",data.credit],["Débito",data.debit],["PIX",data.pix],
+      ["Total cartão",data.card_total],["Vendas",data.total_sales],
+      ["Depósitos",data.deposited_total],["A depositar",data.expected_deposits],
+      ["Bilhetes devolvidos",data.tickets_returned],["Bilhetes trocados",data.tickets_exchanged],
+      ["Bilhetes remarcados",data.tickets_rescheduled],["Cortesias",data.courtesies]];
+    $("#dashboardCards").innerHTML = cards.map(([label,value]) => `<article class="metric"><span>${escapeHtml(label)}</span><b>${typeof value === "number" && !label.startsWith("Bilhetes") && label !== "Cortesias" ? fmt(value) : escapeHtml(value ?? 0)}</b></article>`).join("");
+    $("#pendingCount").textContent = data.pending_deposits;
+    $("#divergenceCount").textContent = data.divergent_deposits;
+    $("#ticketMovementCount").textContent = data.ticket_movements;
+  } catch (error) { $("#dashboardCards").textContent = error.message; }
+}
+
+$("#loadReports").addEventListener("click", loadReports);
+async function loadReports() {
+  const query = new URLSearchParams();
+  if ($("#historyStart").value) query.set("start_date", $("#historyStart").value);
+  if ($("#historyEnd").value) query.set("end_date", $("#historyEnd").value);
+  try {
+    const response = await fetch("/api/reports?" + query);
+    const rows = await response.json();
+    if (!response.ok) throw new Error(rows.detail || "Falha ao carregar histórico");
+    if (!rows.length) { $("#reports").textContent = "Nenhum fechamento encontrado nesse período."; return; }
+    $("#reports").innerHTML = `<table><thead><tr><th>#</th><th>Data</th><th>Agência</th><th>Dinheiro</th><th>Crédito</th><th>Débito</th><th>PIX</th><th>A depositar</th><th>Depositado</th></tr></thead><tbody>${rows.map(row => `<tr><td>${row.id}</td><td>${escapeHtml(row.movement_date)}</td><td>${escapeHtml(row.agency_name || "—")}</td><td>${fmt(row.cash)}</td><td>${fmt(row.credit)}</td><td>${fmt(row.debit)}</td><td>${fmt(row.pix)}</td><td>${fmt(row.amount_to_deposit)}</td><td>${fmt(row.deposit_amount)}</td></tr>`).join("")}</tbody></table>`;
+  } catch (error) { $("#reports").textContent = error.message; }
+}
+
+$("#loadMonthly").addEventListener("click", loadMonthly);
+async function loadMonthly() {
+  const query = new URLSearchParams();
+  if ($("#monthlyYear").value) query.set("year", $("#monthlyYear").value);
+  try {
+    const response = await fetch("/api/reports/monthly?" + query); const rows = await response.json();
+    if (!response.ok) throw new Error(rows.detail || "Falha ao carregar relatório mensal");
+    $("#monthlyReports").innerHTML = rows.length ? `<table><thead><tr><th>Mês</th><th>Fechamentos</th><th>Dinheiro</th><th>Crédito</th><th>Débito</th><th>PIX</th><th>Vendas</th><th>A depositar</th></tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.month)}</td><td>${row.report_count}</td><td>${fmt(row.cash)}</td><td>${fmt(row.credit)}</td><td>${fmt(row.debit)}</td><td>${fmt(row.pix)}</td><td>${fmt(row.total_sales)}</td><td>${fmt(row.amount_to_deposit)}</td></tr>`).join("")}</tbody></table>` : "Nenhum fechamento encontrado.";
+  } catch (error) { $("#monthlyReports").textContent = error.message; }
+}
+
+async function loadReportOptions() {
+  try {
+    const response = await fetch("/api/reports"); const rows = await response.json();
+    $("#depositReport").innerHTML = `<option value="">Sem vínculo</option>` + rows.map(row => `<option value="${row.id}">#${row.id} · ${escapeHtml(row.movement_date)} · previsto ${fmt(row.amount_to_deposit)}</option>`).join("");
+  } catch (_) { /* Mantém a opção sem vínculo disponível. */ }
+}
+
+$("#depositForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(event.target).entries());
+  data.report_id = data.report_id ? Number(data.report_id) : null;
+  data.document_id = documentType === "deposit_receipt" ? documentId : null;
+  data.amount = Number(data.amount);
+  data.cash_note_count = data.cash_note_count ? Number(data.cash_note_count) : null;
+  try {
+    const response = await fetch("/api/deposits", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Não foi possível salvar o depósito");
+    $("#depositStatus").textContent = `Depósito #${result.id} registrado.`;
+    event.target.reset(); resetDocument(); await loadDeposits(); await loadDashboard();
+  } catch (error) { $("#depositStatus").textContent = error.message; }
+});
+
+$("#loadDeposits").addEventListener("click", loadDeposits);
+$("#depositFilter").addEventListener("change", loadDeposits);
+async function loadDeposits() {
+  try {
+    const response = await fetch("/api/deposits"); const rows = await response.json();
+    const status = $("#depositFilter").value;
+    const filtered = status ? rows.filter(row => row.reconciliation_status === status) : rows;
+    if (!filtered.length) { $("#depositsList").textContent = "Nenhum depósito registrado."; return; }
+    $("#depositsList").innerHTML = `<table><thead><tr><th>Data</th><th>Banco</th><th>Fechamento</th><th>Previsto</th><th>Depositado</th><th>Diferença</th><th>Situação</th></tr></thead><tbody>${filtered.map(row => `<tr><td>${escapeHtml(row.deposit_date || "—")}</td><td>${escapeHtml(row.bank || "—")}</td><td>${row.report_id ? `#${row.report_id}` : "—"}</td><td>${fmt(row.amount_to_deposit)}</td><td>${fmt(row.amount)}</td><td>${fmt(row.difference)}</td><td>${escapeHtml(row.reconciliation_status)}</td></tr>`).join("")}</tbody></table>`;
+  } catch (error) { $("#depositsList").textContent = error.message; }
+}
+
+$("#searchTicket").addEventListener("click", searchTicket);
+$("#ticketSearch").addEventListener("keydown", event => { if (event.key === "Enter") searchTicket(); });
+async function searchTicket() {
+  const number = $("#ticketSearch").value.trim(); if (!number) return;
+  try {
+    const response = await fetch("/api/tickets/" + encodeURIComponent(number)); const rows = await response.json();
+    if (!response.ok) throw new Error(rows.detail || "Falha na busca");
+    $("#ticketResults").innerHTML = rows.length ? rows.map(row => `<div class="result"><b>${escapeHtml(row.ticket_number)}</b> · ${escapeHtml(row.movement_type)}${row.amount == null ? "" : ` · ${fmt(row.amount)}`}<br><span class="muted">${row.report_id ? `Fechamento #${row.report_id}` : "Documento de bilhetes"} · ${escapeHtml(row.movement_date || "Data não identificada")}${row.document_filename ? ` · ${escapeHtml(row.document_filename)}` : ""}${row.related_ticket_number ? ` · relacionado a ${escapeHtml(row.related_ticket_number)}` : ""}</span>${row.observations ? `<p>${escapeHtml(row.observations)}</p>` : ""}</div>`).join("") : "<p class='muted'>Nenhuma movimentação encontrada para esse número.</p>";
+  } catch (error) { $("#ticketResults").textContent = error.message; }
+}
+
+function fmt(value) { return value == null ? "—" : Number(value).toLocaleString("pt-BR",{style:"currency",currency:"BRL"}); }
+function updateExportLink() {
+  const query = new URLSearchParams();
+  if ($("#exportStart").value) query.set("start_date", $("#exportStart").value);
+  if ($("#exportEnd").value) query.set("end_date", $("#exportEnd").value);
+  const suffix = query.size ? `?${query}` : "";
+  $("#exportCsv").href = "/api/reports/export.csv" + suffix;
+  $("#exportTicketsCsv").href = "/api/tickets/export.csv" + suffix;
+  $("#exportXlsx").href = "/api/reports/export.xlsx" + suffix;
+}
+$("#exportStart").addEventListener("change", updateExportLink);
+$("#exportEnd").addEventListener("change", updateExportLink);
+$("#printReports").addEventListener("click", () => { switchTab("historico"); setTimeout(() => window.print(), 100); });
+$("#createBackup").addEventListener("click", async () => {
+  $("#backupStatus").textContent = "Criando cópia do banco e das imagens…";
+  try {
+    const response = await fetch("/api/backup", {method:"POST"});
+    if (!response.ok) { const message = await response.json(); throw new Error(message.detail || "Falha ao criar backup"); }
+    const blob = await response.blob();
+    const name = response.headers.get("content-disposition")?.match(/filename=([^;]+)/i)?.[1] || "backup_controle_caixa.zip";
+    const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = name.replaceAll('"', ""); link.click(); URL.revokeObjectURL(link.href);
+    $("#backupStatus").textContent = "Backup criado e baixado. Uma cópia também ficou na pasta backups do projeto.";
+  } catch (error) { $("#backupStatus").textContent = error.message; }
+});
+
+loadDashboard();
