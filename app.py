@@ -30,6 +30,13 @@ from services.openai_reader import ReaderNotConfigured, read_image
 
 DB = BASE / "controle_caixa.db"
 load_dotenv(BASE / ".env")
+if os.getenv("REQUIRE_AUTH", "false").strip().lower() == "true":
+    production_required = ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "APP_OWNER_USER_ID", "CORS_ORIGINS")
+    missing_production = [key for key in production_required if not os.getenv(key, "").strip()]
+    if missing_production:
+        raise RuntimeError("Configuração de produção ausente: " + ", ".join(missing_production))
+    if not os.getenv("DATABASE_URL", "").strip().lower().startswith(("postgres://", "postgresql://")):
+        raise RuntimeError("DATABASE_URL precisa apontar ao PostgreSQL do Supabase em produção.")
 UPLOADS = Path(os.getenv("UPLOADS_DIR", str(BASE / "uploads"))).expanduser()
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 ALLOWED_MOVEMENTS = {"Devolvido", "Trocado", "Remarcado", "Cortesia emitida", "Cortesia devolvida"}
