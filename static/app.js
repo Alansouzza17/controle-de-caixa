@@ -3,6 +3,8 @@ let documentId = null;
 let documentType = null;
 let rawOcr = "";
 let previewObjectUrl = null;
+let documentReview = null;
+let editingReportId = null;
 const $ = s => document.querySelector(s);
 const API_BASE_URL = String(window.API_BASE_URL || "").replace(/\/+$/, "");
 const apiUrl = path => `${API_BASE_URL}${path}`;
@@ -19,13 +21,15 @@ if (API_BASE_URL) {
   dialog.showModal();
   $("#authForm").addEventListener("submit", async event => {
     event.preventDefault();
-    const token = new FormData(event.currentTarget).get("access_token").trim();
+    const form = event.currentTarget;
+    const credentials = Object.fromEntries(new FormData(form).entries());
     $("#authStatus").textContent = "Validando acesso…";
     try {
-      const response = await fetch(apiUrl("/api/auth/session"), {method:"POST",headers:{Authorization:`Bearer ${token}`}});
+      const response = await fetch(apiUrl("/api/auth/session"), {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(credentials)});
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || "Não foi possível autenticar");
-      sessionStorage.setItem("app_access_token", token);
+      sessionStorage.setItem("app_access_token", result.access_token);
+      form.reset();
       dialog.close();
       $("#connectionStatus").textContent = "● Conectado ao servidor online";
       loadDashboard(); loadReports(); loadDeposits();
@@ -54,26 +58,26 @@ document.querySelectorAll(".tab").forEach(button => button.addEventListener("cli
 $("#photo").addEventListener("change", async event => {
   const file = event.target.files[0];
   if (!file) return;
+  const typeChoice = $("#documentType").value;
+  resetDocument();
   $("#uploadStatus").textContent = "Enviando imagem para análise…";
   const form = new FormData();
   form.append("file", file);
-  const typeChoice = $("#documentType").value;
   if (typeChoice !== "unknown") form.append("document_type", typeChoice);
   try {
     const response = await apiFetch("/api/documents/process", {method:"POST", body:form});
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || "Falha no processamento");
     uploadedName = result.filename;
-    documentId = result.document_id;
+    documentId = null;
+    documentReview = result.review;
     documentType = result.document_type;
     rawOcr = result.raw_ocr || "";
     $("#rawOcr").textContent = rawOcr || "Não foi possível reconhecer texto automaticamente.";
     $("#uploadStatus").textContent = `${result.status}\nTipo identificado: ${documentType}. Confira os campos antes de salvar.`;
     $("#documentType").value = documentType;
-    const imageResponse = await apiFetch(result.image_url);
-    if (!imageResponse.ok) throw new Error("Não foi possível abrir a imagem original.");
     if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-    previewObjectUrl = URL.createObjectURL(await imageResponse.blob());
+    previewObjectUrl = URL.createObjectURL(file);
     $("#imagePreview").src = previewObjectUrl;
     $("#imagePreview").classList.remove("hidden");
     $("#cancelDocument").disabled = false;
@@ -87,7 +91,7 @@ $("#photo").addEventListener("change", async event => {
       for (const key of ["bank", "deposit_date", "deposit_time", "amount", "authentication_number", "operation_id", "agency_account", "cash_note_count"]) {
         if (result.extracted[key] !== undefined && depositForm.elements[key]) depositForm.elements[key].value = key === "deposit_date" ? normalizeDateInput(result.extracted[key]) : result.extracted[key];
       }
-      if (result.document_id) $("#depositDocumentHint").textContent = `Comprovante #${result.document_id} pronto para ser vinculado.`;
+      $("#depositDocumentHint").textContent = "Comprovante analisado. Revise e confirme ao salvar.";
       switchTab("depositos");
     } else if (["returned_tickets","exchanged_tickets","rescheduled_tickets","courtesies"].includes(documentType)) {
       const movementTypes = {returned_tickets:"Devolvido",exchanged_tickets:"Trocado",rescheduled_tickets:"Remarcado",courtesies:"Cortesia emitida"};
@@ -140,19 +144,32 @@ function switchTab(id) {
 }
 
 $("#cancelDocument").addEventListener("click", async () => {
-  if (!documentId) return;
-  try {
-    const response = await apiFetch(`/api/documents/${documentId}/cancel`, {method:"POST"});
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.detail || "Não foi possível cancelar");
-    resetDocument();
-    $("#uploadStatus").textContent = "Documento cancelado. A imagem original foi mantida no armazenamento.";
-  } catch (error) { $("#uploadStatus").textContent = error.message; }
+  if (documentId) {
+    try {
+      const response = await apiFetch(`/api/documents/${documentId}/cancel`, {method:"POST"});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Não foi possível cancelar");
+    } catch (error) { $("#uploadStatus").textContent = error.message; return; }
+  }
+  resetDocument();
+  $("#uploadStatus").textContent = "Análise descartada. A imagem temporária foi removida da tela.";
 });
+
+async function confirmDocumentReview() {
+  if (!documentReview) return null;
+  if (documentId) return documentId;
+  const response = await apiFetch("/api/documents/confirm", {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(documentReview)
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.detail || "Não foi possível confirmar os dados extraídos");
+  documentId = result.document_id;
+  return documentId;
+}
 
 $("#reportForm").addEventListener("submit", async event => {
   event.preventDefault();
-  if (documentId && documentType === "deposit_receipt") {
+  if (documentReview && documentType === "deposit_receipt") {
     $("#saveStatus").textContent = "Este é um comprovante. Registre-o na aba Depósitos para vinculá-lo a um fechamento.";
     return;
   }
@@ -161,8 +178,17 @@ $("#reportForm").addEventListener("submit", async event => {
   const numericFields = ["cash","credit","debit","pix","card_total","total_sales","amount_to_deposit","deposit_amount",
     "tickets_sold_count","tickets_returned_count","tickets_exchanged_count","tickets_rescheduled_count","courtesies_count"];
   for (const key of numericFields) data[key] = data[key] === "" ? null : Number(data[key]);
-  data.source_image = uploadedName;
-  data.raw_ocr = rawOcr;
+  if (documentReview) {
+    try { await confirmDocumentReview(); }
+    catch (error) { $("#saveStatus").textContent = "Não foi possível confirmar a leitura: " + error.message; return; }
+  }
+  if (documentReview) {
+    data.source_image = uploadedName;
+    data.raw_ocr = rawOcr;
+  } else if (!editingReportId) {
+    data.source_image = null;
+    data.raw_ocr = null;
+  }
   data.other_totals = Object.fromEntries($("#otherTotals").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
     const [label, value] = line.split(";").map(part => part.trim());
     return [label, value ? parseNumber(value) : null];
@@ -176,16 +202,21 @@ $("#reportForm").addEventListener("submit", async event => {
   });
   $("#saveStatus").textContent = "Salvando fechamento confirmado…";
   try {
-    const response = await apiFetch("/api/reports", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+    const response = await apiFetch(editingReportId ? `/api/reports/${editingReportId}` : "/api/reports", {
+      method:editingReportId ? "PUT" : "POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)
+    });
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || "Erro ao salvar");
-    $("#saveStatus").textContent = `Fechamento #${result.id} salvo.` + (result.possible_duplicate_tickets.length ? ` Atenção: ${result.possible_duplicate_tickets.length} bilhete(s) também aparecem em documentos anteriores; confira a consulta.` : "");
-    form.reset(); $("#tickets").value = ""; $("#otherTotals").value = ""; resetDocument();
+    const savedId = result.id;
+    const duplicates = result.possible_duplicate_tickets || [];
+    $("#saveStatus").textContent = `Fechamento #${savedId} ${editingReportId ? "atualizado" : "salvo"}.` + (duplicates.length ? ` Atenção: ${duplicates.length} bilhete(s) também aparecem em documentos anteriores; confira a consulta.` : "");
+    form.reset(); $("#tickets").value = ""; $("#otherTotals").value = ""; editingReportId = null;
+    $("#saveReportButton").textContent = "Conferi — salvar fechamento"; $("#cancelEdit").classList.add("hidden"); resetDocument();
   } catch (error) { $("#saveStatus").textContent = "Não foi possível salvar: " + error.message; }
 });
 
 function resetDocument() {
-  uploadedName = null; documentId = null; documentType = null; rawOcr = "";
+  uploadedName = null; documentId = null; documentType = null; rawOcr = ""; documentReview = null;
   $("#photo").value = ""; $("#cancelDocument").disabled = true;
   if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
   previewObjectUrl = null;
@@ -207,9 +238,10 @@ function parseTicketLines(text, defaultType) {
 
 $("#ticketDocumentForm").addEventListener("submit", async event => {
   event.preventDefault();
-  if (!documentId) { $("#ticketDocStatus").textContent = "Processe primeiro uma imagem de relatório de bilhetes."; return; }
+  if (!documentReview) { $("#ticketDocStatus").textContent = "Processe primeiro uma imagem de relatório de bilhetes."; return; }
   const tickets = parseTicketLines($("#ticketDocEntries").value, $("#ticketDocType").value);
   try {
+    await confirmDocumentReview();
     const response = await apiFetch("/api/ticket-documents", {method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({document_id:documentId,operation_date:$("#ticketDocDate").value,movement_type:$("#ticketDocType").value,tickets})});
     const result = await response.json();
@@ -220,9 +252,12 @@ $("#ticketDocumentForm").addEventListener("submit", async event => {
 });
 
 $("#clear").addEventListener("click", () => {
-  $("#reportForm").reset(); $("#tickets").value = ""; $("#otherTotals").value = ""; resetDocument();
+  $("#reportForm").reset(); $("#tickets").value = ""; $("#otherTotals").value = ""; editingReportId = null;
+  $("#saveReportButton").textContent = "Conferi — salvar fechamento"; $("#cancelEdit").classList.add("hidden"); resetDocument();
   $("#saveStatus").textContent = "Formulário limpo. Campos reconhecidos devem ser revisados antes do salvamento.";
 });
+
+$("#cancelEdit").addEventListener("click", () => $("#clear").click());
 
 $("#refreshDash").addEventListener("click", loadDashboard);
 async function loadDashboard() {
@@ -257,9 +292,44 @@ async function loadReports() {
     const rows = await response.json();
     if (!response.ok) throw new Error(rows.detail || "Falha ao carregar histórico");
     if (!rows.length) { $("#reports").textContent = "Nenhum fechamento encontrado nesse período."; return; }
-    $("#reports").innerHTML = `<table><thead><tr><th>#</th><th>Data</th><th>Agência</th><th>Dinheiro</th><th>Crédito</th><th>Débito</th><th>PIX</th><th>A depositar</th><th>Depositado</th></tr></thead><tbody>${rows.map(row => `<tr><td>${row.id}</td><td>${escapeHtml(row.movement_date)}</td><td>${escapeHtml(row.agency_name || "—")}</td><td>${fmt(row.cash)}</td><td>${fmt(row.credit)}</td><td>${fmt(row.debit)}</td><td>${fmt(row.pix)}</td><td>${fmt(row.amount_to_deposit)}</td><td>${fmt(row.deposit_amount)}</td></tr>`).join("")}</tbody></table>`;
+    $("#reports").innerHTML = `<table><thead><tr><th>#</th><th>Data</th><th>Agência</th><th>Dinheiro</th><th>Crédito</th><th>Débito</th><th>PIX</th><th>A depositar</th><th>Depositado</th><th>Ações</th></tr></thead><tbody>${rows.map(row => `<tr><td>${row.id}</td><td>${escapeHtml(row.movement_date)}</td><td>${escapeHtml(row.agency_name || "—")}</td><td>${fmt(row.cash)}</td><td>${fmt(row.credit)}</td><td>${fmt(row.debit)}</td><td>${fmt(row.pix)}</td><td>${fmt(row.amount_to_deposit)}</td><td>${fmt(row.deposit_amount)}</td><td><button type="button" class="secondary" data-report-action="edit" data-report-id="${row.id}">Editar</button> <button type="button" class="secondary" data-report-action="delete" data-report-id="${row.id}">Excluir</button></td></tr>`).join("")}</tbody></table>`;
   } catch (error) { $("#reports").textContent = error.message; }
 }
+
+$("#reports").addEventListener("click", async event => {
+  const button = event.target.closest("button[data-report-action]");
+  if (!button) return;
+  const id = Number(button.dataset.reportId);
+  if (button.dataset.reportAction === "delete") {
+    if (!confirm(`Excluir o fechamento #${id}? Os depósitos vinculados ficarão sem vínculo; bilhetes do fechamento serão removidos.`)) return;
+    try {
+      const response = await apiFetch(`/api/reports/${id}`, {method:"DELETE"});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Não foi possível excluir o fechamento");
+      await loadReports(); await loadDashboard();
+    } catch (error) { alert(error.message); }
+    return;
+  }
+  try {
+    const response = await apiFetch(`/api/reports/${id}`);
+    const report = await response.json();
+    if (!response.ok) throw new Error(report.detail || "Não foi possível carregar o fechamento");
+    resetDocument();
+    const form = $("#reportForm");
+    for (const [key, value] of Object.entries(report)) {
+      const field = form.elements[key];
+      if (!field || value === null || value === undefined || ["tickets", "other_totals"].includes(key)) continue;
+      field.value = field.type === "date" ? normalizeDateInput(value) : value;
+    }
+    $("#otherTotals").value = Object.entries(report.other_totals || {}).map(([key, value]) => `${key};${value}`).join("\n");
+    $("#tickets").value = (report.tickets || []).map(ticket => [ticket.ticket_number,ticket.movement_type,ticket.amount ?? "",ticket.related_ticket_number ?? ""].join(";")).join("\n");
+    editingReportId = id;
+    $("#saveReportButton").textContent = `Salvar alterações do fechamento #${id}`;
+    $("#cancelEdit").classList.remove("hidden");
+    $("#saveStatus").textContent = `Editando fechamento #${id}.`;
+    switchTab("novo");
+  } catch (error) { alert(error.message); }
+});
 
 $("#loadMonthly").addEventListener("click", loadMonthly);
 async function loadMonthly() {
@@ -283,7 +353,9 @@ $("#depositForm").addEventListener("submit", async event => {
   event.preventDefault();
   const data = Object.fromEntries(new FormData(event.target).entries());
   data.report_id = data.report_id ? Number(data.report_id) : null;
-  data.document_id = documentType === "deposit_receipt" ? documentId : null;
+  try {
+    data.document_id = documentType === "deposit_receipt" ? await confirmDocumentReview() : null;
+  } catch (error) { $("#depositStatus").textContent = "Não foi possível confirmar a leitura: " + error.message; return; }
   data.amount = Number(data.amount);
   data.cash_note_count = data.cash_note_count ? Number(data.cash_note_count) : null;
   try {

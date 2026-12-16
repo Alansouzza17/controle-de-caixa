@@ -1,3 +1,4 @@
+import asyncio
 import io
 import sqlite3
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
+import httpx
 from PIL import Image
 
 import app as app_module
@@ -58,6 +60,7 @@ class ReportAndDepositApiTests(unittest.TestCase):
         self.uploads = root / "uploads"
         self.uploads.mkdir()
         self.patches = [
+            patch.dict("os.environ", {"DOCUMENT_READER": "tesseract"}),
             patch.object(database, "DB_PATH", self.db_path),
             patch.object(app_module, "UPLOADS", self.uploads),
             patch.object(app_module, "DB", self.db_path),
@@ -85,6 +88,27 @@ class ReportAndDepositApiTests(unittest.TestCase):
         ticket = app_module.find_ticket("123-456-789")
         self.assertEqual(ticket[0]["movement_type"], "Devolvido")
         self.assertEqual(ticket[0]["amount"], 25)
+
+    def test_report_can_be_edited_and_deleted_without_erasing_deposit(self):
+        created = self.create_report()
+        app_module.create_deposit(app_module.Deposit(report_id=created["id"], amount=100))
+        detail = app_module.get_report(created["id"])
+        updated = app_module.update_report(created["id"], app_module.Report(
+            movement_date=detail["movement_date"], cash=650, amount_to_deposit=650,
+            tickets=[{"ticket_number":"999888777","movement_type":"Trocado","amount":10}],
+            other_totals={"Taxa":2.5},
+        ))
+        self.assertEqual(updated["id"], created["id"])
+        changed = app_module.get_report(created["id"])
+        self.assertEqual(changed["cash"], 650)
+        self.assertEqual(changed["tickets"][0]["ticket_number"], "999888777")
+        self.assertEqual(changed["other_totals"], {"Taxa":2.5})
+        deleted = app_module.delete_report(created["id"])
+        self.assertEqual(deleted["id"], created["id"])
+        self.assertEqual(app_module.list_reports(), [])
+        deposit = app_module.list_deposits()[0]
+        self.assertIsNone(deposit["report_id"])
+        self.assertEqual(deposit["amount"], 100)
 
     def test_duplicate_ticket_inside_document_is_rejected(self):
         with self.assertRaises(HTTPException) as error:
@@ -126,13 +150,15 @@ class ReportAndDepositApiTests(unittest.TestCase):
     def test_unlinked_ticket_document_is_searchable_and_duplicates_are_flagged(self):
         with patch.object(app_module, "run_tesseract", return_value=("Bilhetes devolvidos", 0.9)):
             first = app_module._process_content(self.make_png(), "returned-1.png", "returned_tickets")
+            first_doc = app_module.confirm_document(app_module.DocumentReview(**first["review"]))
             result = app_module.confirm_ticket_document(app_module.TicketDocument(
-                document_id=first["document_id"], operation_date="2026-12-10",
+                document_id=first_doc["document_id"], operation_date="2026-12-10",
                 tickets=[{"ticket_number":"555666777","movement_type":"Devolvido"}],
             ))
             second = app_module._process_content(self.make_png(), "returned-2.png", "returned_tickets")
+            second_doc = app_module.confirm_document(app_module.DocumentReview(**second["review"]))
             repeated = app_module.confirm_ticket_document(app_module.TicketDocument(
-                document_id=second["document_id"], operation_date="2026-12-11",
+                document_id=second_doc["document_id"], operation_date="2026-12-11",
                 tickets=[{"ticket_number":"555666777","movement_type":"Devolvido"}],
             ))
         self.assertEqual(result["ticket_count"], 1)
@@ -162,26 +188,105 @@ class ReportAndDepositApiTests(unittest.TestCase):
         image.save(content, format="PNG")
         return content.getvalue()
 
-    def test_document_review_cancel_confirm_and_original_image(self):
+    def test_document_image_is_temporary_and_only_review_data_is_saved_on_confirmation(self):
         with patch.object(app_module, "run_tesseract", return_value=("RESUMO DE CAIXA RCA\nDinheiro R$ 12,00", 0.92)):
             document = app_module._process_content(self.make_png(), "rca.png")
         self.assertEqual(document["document_type"], "cash_report")
-        original = app_module.document_image(document["document_id"])
-        self.assertTrue(Path(original.path).is_file())
+        self.assertEqual(list(self.uploads.iterdir()), [])
+        with database.database() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM documents").fetchone()[0], 0)
+        confirmed = app_module.confirm_document(app_module.DocumentReview(**document["review"]))
         saved = self.create_report(source_image=document["filename"], raw_ocr=document["raw_ocr"])
         self.assertEqual(saved["id"], 1)
         with self.assertRaises(HTTPException) as error:
-            app_module.cancel_document(document["document_id"])
+            app_module.cancel_document(confirmed["document_id"])
         self.assertEqual(error.exception.status_code, 409)
+        with database.database() as con:
+            row = con.execute("SELECT stored_path FROM documents WHERE id=?", (confirmed["document_id"],)).fetchone()
+        self.assertEqual(row["stored_path"], "")
 
-    def test_invalid_image_rejected_and_cancelled_image_retained(self):
+    def test_invalid_image_rejected_without_writing_files(self):
         with self.assertRaises(HTTPException) as error:
             app_module._process_content(b"not an image", "fake.png")
         self.assertEqual(error.exception.status_code, 415)
         with patch.object(app_module, "run_tesseract", return_value=("", None)):
             document = app_module._process_content(self.make_png(), "receipt.png")
-        app_module.cancel_document(document["document_id"])
-        self.assertTrue(Path(app_module.document_image(document["document_id"]).path).is_file())
+        self.assertEqual(list(self.uploads.iterdir()), [])
+        self.assertIsNone(document.get("document_id"))
+
+    def test_cancel_before_confirmation_does_not_persist_extraction(self):
+        with patch.object(app_module, "run_tesseract", return_value=("", None)):
+            app_module._process_content(self.make_png(), "receipt.png")
+        with database.database() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM documents").fetchone()[0], 0)
+
+    def test_health_check_uses_database(self):
+        result = app_module.health()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["database"], "api.db")
+
+    def test_http_image_processing_is_temporary_and_frontend_can_reach_api(self):
+        async def request_image():
+            transport = httpx.ASGITransport(app=app_module.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                return await client.post("/api/documents/process", files={"file": ("recibo.png", self.make_png(), "image/png")})
+        with patch.object(app_module, "run_tesseract", return_value=("valor R$ 25,00", 0.9)):
+            response = asyncio.run(request_image())
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("review", response.json())
+        self.assertNotIn("image_url", response.json())
+        self.assertEqual(list(self.uploads.iterdir()), [])
+        with database.database() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM documents").fetchone()[0], 0)
+
+    def test_http_report_create_edit_delete_flow(self):
+        async def exercise():
+            transport = httpx.ASGITransport(app=app_module.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                created = await client.post("/api/reports", json={
+                    "movement_date":"2026-12-15", "cash":100,
+                    "tickets":[{"ticket_number":"123456789","movement_type":"Devolvido"}],
+                })
+                report_id = created.json()["id"]
+                detail = await client.get(f"/api/reports/{report_id}")
+                updated = await client.put(f"/api/reports/{report_id}", json={
+                    "movement_date":"2026-12-15", "cash":200,
+                    "tickets":[{"ticket_number":"987654321","movement_type":"Trocado"}],
+                })
+                deleted = await client.delete(f"/api/reports/{report_id}")
+                return created, detail, updated, deleted
+        with patch.dict("os.environ", {"REQUIRE_AUTH":"false"}):
+            created, detail, updated, deleted = asyncio.run(exercise())
+        self.assertEqual(created.status_code, 200)
+        self.assertEqual(detail.json()["tickets"][0]["ticket_number"], "123456789")
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(deleted.status_code, 200)
+
+    def test_authenticated_api_requires_supabase_owner_session(self):
+        async def request_reports(headers):
+            transport = httpx.ASGITransport(app=app_module.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                return await client.get("/api/reports", headers=headers)
+        with patch.dict("os.environ", {"REQUIRE_AUTH":"true", "CORS_ORIGINS":"https://caixa.example"}), \
+             patch.object(app_module, "_supabase_auth", return_value={"id":"owner-123"}) as verify:
+            response = asyncio.run(request_reports({"Authorization":"Bearer test-session"}))
+            denied = asyncio.run(request_reports({}))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(denied.status_code, 401)
+        verify.assert_called_once()
+
+    def test_supabase_auth_rejects_accounts_other_than_configured_owner(self):
+        with patch.dict("os.environ", {"SUPABASE_URL":"https://project.supabase.co", "SUPABASE_ANON_KEY":"anon", "APP_OWNER_USER_ID":"owner-123"}), \
+             patch.object(app_module, "_supabase_auth", wraps=app_module._supabase_auth):
+            with patch("urllib.request.urlopen") as urlopen:
+                class FakeResponse:
+                    def __enter__(self): return self
+                    def __exit__(self, *args): return False
+                    def read(self): return b'{"id":"different-user"}'
+                urlopen.return_value = FakeResponse()
+                with self.assertRaises(HTTPException) as error:
+                    app_module._supabase_auth("GET", "/auth/v1/user", token="jwt")
+        self.assertEqual(error.exception.status_code, 403)
 
     def test_missing_tesseract_keeps_document_for_manual_review(self):
         with patch.object(app_module, "run_tesseract", side_effect=FileNotFoundError("tesseract missing")):

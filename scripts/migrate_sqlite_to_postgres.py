@@ -4,10 +4,10 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
+from datetime import datetime
 from pathlib import Path
+import tempfile
+import zipfile
 
 from dotenv import load_dotenv
 
@@ -19,38 +19,34 @@ TABLES = ("agencies", "cash_reports", "documents", "ticket_movements",
           "document_ticket_movements", "deposits", "ocr_processings", "audit_log")
 
 
-def upload_images(source_path: Path) -> int:
-    api_url = os.getenv("MIGRATION_API_URL", "").strip().rstrip("/")
-    token = os.getenv("APP_ACCESS_TOKEN", "").strip()
-    if not api_url or not token:
-        raise RuntimeError("Defina MIGRATION_API_URL e APP_ACCESS_TOKEN para copiar as imagens.")
-    upload_dir = source_path.parent / "uploads"
-    copied = 0
-    for image in sorted(upload_dir.glob("*")):
-        if not image.is_file():
-            continue
-        endpoint = api_url + "/api/migration/images/" + urllib.parse.quote(image.name, safe="")
-        request = urllib.request.Request(endpoint, data=image.read_bytes(), method="POST", headers={
-            "Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream",
-        })
-        with urllib.request.urlopen(request, timeout=60) as response:
-            if response.status != 200:
-                raise RuntimeError(f"Falha ao transferir {image.name}: HTTP {response.status}")
-        copied += 1
-    return copied
+def create_backup(source_path: Path) -> Path:
+    backup_dir = source_path.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    destination = backup_dir / f"controle-caixa-pre-migracao-{stamp}.zip"
+    with tempfile.TemporaryDirectory() as temp_dir:
+        snapshot = Path(temp_dir) / "controle_caixa.db"
+        with sqlite3.connect(source_path) as source, sqlite3.connect(snapshot) as backup:
+            source.backup(backup)
+        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.write(snapshot, "controle_caixa.db")
+            upload_dir = source_path.parent / "uploads"
+            if upload_dir.is_dir():
+                for image in upload_dir.rglob("*"):
+                    if image.is_file():
+                        archive.write(image, Path("uploads") / image.relative_to(upload_dir))
+    print(f"Backup SQLite criado: {destination}")
+    return destination
 
 
 def migrate(source_path: Path) -> dict[str, int]:
     if not os.getenv("DATABASE_URL", "").strip():
         raise RuntimeError("Defina DATABASE_URL para o PostgreSQL de destino.")
-    if not os.getenv("MIGRATION_API_URL", "").strip() or not os.getenv("APP_ACCESS_TOKEN", "").strip():
-        raise RuntimeError("Defina MIGRATION_API_URL e APP_ACCESS_TOKEN para transferir as imagens.")
     if not source_path.is_file():
         raise FileNotFoundError(f"Banco SQLite não encontrado: {source_path}")
-    if not (source_path.parent / "uploads").is_dir():
-        raise FileNotFoundError(f"Pasta de imagens não encontrada: {source_path.parent / 'uploads'}")
 
-    database.init_db()
+    create_backup(source_path)
+    database.init_db(legacy_data_migrations=False)
     counts: dict[str, int] = {}
     with sqlite3.connect(source_path) as source, database.database() as target:
         source.row_factory = sqlite3.Row
@@ -84,13 +80,9 @@ def migrate(source_path: Path) -> dict[str, int]:
 
 
 if __name__ == "__main__":
-    args = [arg for arg in sys.argv[1:] if arg != "--images-only"]
+    args = list(sys.argv[1:])
     db_file = Path(args[0]) if args else database.DB_PATH
-    if "--images-only" in sys.argv[1:]:
-        print(f"Imagens transferidas: {upload_images(db_file)}")
-    else:
-        result = migrate(db_file)
-        for table, count in result.items():
-            print(f"{table}: {count} registros copiados")
-        print("Migração dos registros concluída. O SQLite original foi preservado.")
-        print(f"Imagens transferidas: {upload_images(db_file)}")
+    result = migrate(db_file)
+    for table, count in result.items():
+        print(f"{table}: {count} registros copiados")
+    print("Migração dos registros concluída. O SQLite e a pasta uploads locais foram preservados; imagens não foram enviadas ao serviço online.")

@@ -8,7 +8,7 @@
 </head>
 <body>
 <header><div class="brand"> CIC <span>Controle Inteligente de Caixa</span></div><div class="local" id="connectionStatus">● Conectando ao sistema</div></header>
-<dialog id="authDialog"><form id="authForm"><h2>Acesso ao sistema</h2><p>Informe a senha de acesso definida no servidor.</p><label>Senha<input name="access_token" type="password" autocomplete="current-password" required></label><button class="primary" type="submit">Entrar</button><p id="authStatus" class="status" role="status"></p></form></dialog>
+  <dialog id="authDialog"><form id="authForm"><h2>Acesso ao sistema</h2><p>Entre com a conta autorizada no Supabase.</p><label>E-mail<input name="email" type="email" autocomplete="username" required></label><label>Senha<input name="password" type="password" autocomplete="current-password" required></label><button class="primary" type="submit">Entrar</button><p id="authStatus" class="status" role="status"></p></form></dialog>
 <main>
 <section class="hero"><div><p class="eyebrow">GESTÃO DE AGÊNCIA</p><h1>Seu caixa, organizado.</h1><p>Registre, confira e acompanhe documentos e movimentações.</p></div><div class="hero-icon">▤</div></section>
 <nav aria-label="Navegação principal">
@@ -22,7 +22,7 @@
 </section>
 
 <section id="novo" class="panel hidden">
-<h2>Processar documento</h2><p class="muted">A imagem original fica guardada no armazenamento do sistema. Os campos sugeridos precisam ser conferidos antes de salvar.</p>
+<h2>Processar documento</h2><p class="muted">A imagem é analisada temporariamente e descartada. Revise e corrija os campos antes de salvar.</p>
 <div class="upload-grid"><label class="upload"><span class="upload-icon">＋</span><b>Fotografar ou escolher imagem</b><small>JPG, PNG ou WEBP · até 15 MB</small><input id="photo" type="file" accept="image/*" capture="environment"></label><div><label>Tipo de documento<select id="documentType"><option value="unknown">Detectar automaticamente</option><option value="cash_report">Resumo de caixa (RCA)</option><option value="deposit_receipt">Comprovante de depósito</option><option value="returned_tickets">Bilhetes devolvidos</option><option value="exchanged_tickets">Bilhetes trocados</option><option value="rescheduled_tickets">Bilhetes remarcados</option><option value="courtesies">Cortesias</option></select></label><div id="uploadStatus" class="status">Nenhuma imagem processada.</div><img id="imagePreview" class="preview hidden" alt="Prévia do documento enviado"></div></div>
 <div class="actions"><button type="button" id="cancelDocument" class="secondary" disabled>Cancelar documento</button></div>
 <div id="fieldReview" class="status" aria-live="polite"></div>
@@ -35,7 +35,7 @@
 </div>
 <h2>Depósito informado no fechamento (opcional)</h2><div class="fields"><label>Data do depósito<input name="deposit_date" type="date"></label><label>Valor depositado (R$)<input name="deposit_amount" type="number" min="0" step="0.01"></label><label class="wide">Observações<input name="deposit_notes" maxlength="2000"></label></div>
 <h2>Outros totais e bilhetes</h2><p class="muted">Campos adicionais do documento: um por linha no formato nome;valor. Bilhetes: número;tipo;valor opcional;número relacionado.</p><textarea id="otherTotals" rows="3" placeholder="Taxa;12,00&#10;Seguro;4,50"></textarea><textarea id="tickets" rows="4" placeholder="116414539;Devolvido;75,00;116414538"></textarea>
-<details><summary>Ver texto original reconhecido pelo OCR</summary><pre id="rawOcr">Ainda não há texto reconhecido.</pre></details><div class="actions"><button type="button" class="secondary" id="clear">Limpar formulário</button><button type="submit" class="primary">Conferi — salvar fechamento</button></div><p id="saveStatus" class="status" role="status"></p>
+<details><summary>Ver texto reconhecido</summary><pre id="rawOcr">Ainda não há texto reconhecido.</pre></details><div class="actions"><button type="button" class="secondary" id="clear">Limpar formulário</button><button type="button" class="secondary hidden" id="cancelEdit">Cancelar edição</button><button type="submit" class="primary" id="saveReportButton">Conferi — salvar fechamento</button></div><p id="saveStatus" class="status" role="status"></p>
 </form>
 </section>
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
 import re
 import sqlite3
@@ -10,7 +9,6 @@ import tempfile
 import uuid
 import zipfile
 import os
-import secrets
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
@@ -20,9 +18,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict, Field
 from dotenv import load_dotenv
 
+import database as db
 from database import BASE, database, init_db
 from services.ocr import EXTENSIONS, normalize_image, run_tesseract, tesseract_available
 from services.parsing import parse_document
@@ -31,7 +31,6 @@ from services.openai_reader import ReaderNotConfigured, read_image
 DB = BASE / "controle_caixa.db"
 load_dotenv(BASE / ".env")
 UPLOADS = Path(os.getenv("UPLOADS_DIR", str(BASE / "uploads"))).expanduser()
-UPLOADS.mkdir(exist_ok=True)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 ALLOWED_MOVEMENTS = {"Devolvido", "Trocado", "Remarcado", "Cortesia emitida", "Cortesia devolvida"}
 
@@ -39,11 +38,45 @@ app = FastAPI(title="Controle Inteligente de Caixa", version="2.0.0")
 allowed_origins = [origin.strip().rstrip("/") for origin in os.getenv(
     "CORS_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000"
 ).split(",") if origin.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_methods=["GET", "POST"],
+if os.getenv("REQUIRE_AUTH", "false").strip().lower() == "true" and "*" in allowed_origins:
+    raise RuntimeError("CORS_ORIGINS precisa listar domínios específicos em produção; '*' não é permitido.")
+app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_methods=["GET", "POST", "PUT", "DELETE"],
                    allow_headers=["Content-Type", "Authorization"],
                    expose_headers=["Content-Disposition"], allow_credentials=False)
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 init_db()
+
+
+def _supabase_auth(method: str, path: str, *, token: str = "", payload: dict | None = None) -> dict:
+    base = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    anon_key = os.getenv("SUPABASE_ANON_KEY", "").strip()
+    owner_id = os.getenv("APP_OWNER_USER_ID", "").strip()
+    if not base or not anon_key or not owner_id:
+        raise HTTPException(503, "Autenticação Supabase não está configurada no servidor.")
+    import urllib.error
+    import urllib.request
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"apikey": anon_key, "Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(base + path, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 401, 403):
+            raise HTTPException(401, "Credenciais inválidas ou sessão expirada.") from None
+        raise HTTPException(502, "Não foi possível validar a autenticação Supabase.") from None
+    except Exception:
+        raise HTTPException(502, "Não foi possível validar a autenticação Supabase.") from None
+    user = result.get("user") if method == "POST" else result
+    if not isinstance(user, dict) or str(user.get("id", "")) != owner_id:
+        raise HTTPException(403, "Esta conta não está autorizada a acessar estes dados.")
+    if method == "POST":
+        result["user"] = {"id": user.get("id"), "email": user.get("email")}
+    return result
 
 
 @app.middleware("http")
@@ -52,27 +85,37 @@ async def protect_api(request: Request, call_next):
             and request.url.path.startswith("/api/")
             and request.url.path not in {"/api/health", "/api/auth/session"}
             and request.method != "OPTIONS"):
-        expected = os.getenv("APP_ACCESS_TOKEN", "").strip()
         supplied = request.headers.get("Authorization", "")
         actual = supplied.removeprefix("Bearer ").strip() if supplied.startswith("Bearer ") else ""
-        if not expected:
-            return JSONResponse({"detail": "Autenticação do servidor não configurada."}, status_code=503)
-        if not actual or not secrets.compare_digest(actual, expected):
+        if not actual:
             return JSONResponse({"detail": "Acesso não autorizado."}, status_code=401)
+        try:
+            await run_in_threadpool(_supabase_auth, "GET", "/auth/v1/user", token=actual)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     return await call_next(request)
 
 
 @app.post("/api/auth/session")
-def validate_session(authorization: str | None = Header(default=None)):
+async def validate_session(request: Request, authorization: str | None = Header(default=None)):
     if os.getenv("REQUIRE_AUTH", "false").strip().lower() != "true":
         return {"authenticated": True}
-    expected = os.getenv("APP_ACCESS_TOKEN", "").strip()
     actual = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else ""
-    if not expected:
-        raise HTTPException(503, "Autenticação do servidor não configurada.")
-    if not actual or not secrets.compare_digest(actual, expected):
-        raise HTTPException(401, "Senha de acesso incorreta.")
-    return {"authenticated": True}
+    if actual:
+        await run_in_threadpool(_supabase_auth, "GET", "/auth/v1/user", token=actual)
+        return {"authenticated": True}
+    try:
+        credentials = await request.json()
+    except Exception:
+        credentials = {}
+    if not isinstance(credentials, dict) or not credentials.get("email") or not credentials.get("password"):
+        raise HTTPException(401, "Informe o e-mail e a senha da conta autorizada.")
+    result = await run_in_threadpool(
+        _supabase_auth, "POST", "/auth/v1/token?grant_type=password",
+        payload={"email": str(credentials["email"]), "password": str(credentials["password"])},
+    )
+    return {"authenticated": True, "access_token": result.get("access_token"),
+            "expires_in": result.get("expires_in")}
 
 
 class Ticket(BaseModel):
@@ -171,8 +214,11 @@ def home():
 
 
 async def _process_image(file: UploadFile, selected_type: str | None = None) -> dict:
-    content = await file.read(MAX_UPLOAD_BYTES + 1)
-    return await run_in_threadpool(_process_content, content, file.filename, selected_type)
+    try:
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
+        return await run_in_threadpool(_process_content, content, file.filename, selected_type)
+    finally:
+        await file.close()
 
 
 def _process_content(content: bytes, original_name: str | None = None, selected_type: str | None = None) -> dict:
@@ -185,13 +231,30 @@ def _process_content(content: bytes, original_name: str | None = None, selected_
     except Exception as exc:
         raise HTTPException(415, str(exc) or "Imagem inválida.") from exc
 
+    # The image is processed from memory only. Nothing below this point writes
+    # the uploaded bytes (or a data URL) to disk or to the database.
     filename = f"{uuid.uuid4().hex}{EXTENSIONS[image_format]}"
-    path = UPLOADS / filename
-    path.write_bytes(content)
-    reader = os.getenv("DOCUMENT_READER", "openai").strip().lower()
+    reader = os.getenv("DOCUMENT_READER", "gemini").strip().lower()
     raw_text, confidence, engine, status = "", {}, reader, ""
     field_meta, provider, model, response_id, raw_output, prompt_version, error_code = {}, None, None, None, None, None, None
-    if reader == "openai":
+    if reader == "gemini":
+        try:
+            from services.gemini_reader import read_image as read_gemini_image
+            result = read_gemini_image(content, f"image/{'jpeg' if image_format == 'JPEG' else image_format.lower()}")
+            extracted, confidence, field_meta = result["extracted"], result["confidence"], result["field_meta"]
+            provider, model, response_id = result["provider"], result["model"], result["response_id"]
+            raw_output, prompt_version = result["raw_output"], result["prompt_version"]
+            raw_text = extracted.get("raw_text", "") or ""
+            status = "Leitura Gemini concluída. Confira os campos e evidências antes de confirmar."
+        except ReaderNotConfigured as exc:
+            extracted = {"document_type": "unknown", "raw_text": ""}
+            error_code, status = "gemini_not_configured", str(exc) + " A imagem não foi salva; revise os campos manualmente."
+        except Exception:
+            extracted = {"document_type": "unknown", "raw_text": ""}
+            error_code, status = "gemini_read_failed", "Falha na leitura Gemini; revise manualmente. A imagem não foi salva."
+    elif reader == "openai":
+        if os.getenv("ALLOW_PAID_AI", "false").strip().lower() != "true":
+            raise HTTPException(503, "O leitor OpenAI está desativado para evitar chamadas pagas.")
         try:
             result = read_image(content, f"image/{'jpeg' if image_format == 'JPEG' else image_format.lower()}")
             extracted, confidence, field_meta = result["extracted"], result["confidence"], result["field_meta"]
@@ -204,7 +267,7 @@ def _process_content(content: bytes, original_name: str | None = None, selected_
             error_code, status = "openai_not_configured", str(exc) + " Configure DOCUMENT_READER=tesseract para usar o OCR local."
         except Exception as exc:
             extracted = {"document_type": "unknown", "raw_text": ""}
-            error_code, status = "openai_read_failed", f"Falha na leitura OpenAI; revise manualmente. ({str(exc)[:180]})"
+            error_code, status = "openai_read_failed", "Falha na leitura OpenAI; revise manualmente."
     elif reader == "tesseract":
         engine = "tesseract"
         try:
@@ -219,35 +282,23 @@ def _process_content(content: bytes, original_name: str | None = None, selected_
             status = "Imagem recebida. OCR local indisponível; revise manualmente e confirme que o Tesseract está instalado."
             if str(exc): status += f" ({str(exc)[:160]})"
     else:
-        raise HTTPException(500, "DOCUMENT_READER inválido. Use openai ou tesseract.")
+        raise HTTPException(500, "DOCUMENT_READER inválido. Use gemini, openai ou tesseract.")
     detected_type = selected_type or extracted.get("document_type", "unknown")
     if selected_type:
         extracted["document_type"] = selected_type
     confidence_by_field = confidence
-    now = datetime.now().isoformat(timespec="seconds")
-    sha256 = hashlib.sha256(content).hexdigest()
-    with database() as con:
-        cur = con.execute("""INSERT INTO documents
-            (filename,original_name,document_type,stored_path,created_at,sha256,mime_type,status,raw_ocr)
-            VALUES(?,?,?,?,?,?,?,?,?)""", (
-            filename, Path(original_name or "imagem").name[:255], detected_type, str(path), now,
-            sha256, f"image/{'jpeg' if image_format == 'JPEG' else image_format.lower()}", "pending_review", raw_text,
-        ))
-        doc_id = cur.lastrowid
-        con.execute("""INSERT INTO ocr_processings
-            (document_id,engine,raw_text,extracted_json,confidence_json,status,created_at,
-             provider,model,response_id,raw_output_json,error_code,prompt_version)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
-            doc_id, engine, raw_text, json.dumps(extracted, ensure_ascii=False),
-            json.dumps(confidence_by_field, ensure_ascii=False), status, now, provider, model,
-            response_id, json.dumps(raw_output, ensure_ascii=False) if raw_output else None,
-            error_code, prompt_version,
-        ))
-        _audit(con, "document", doc_id, "processed", {"document_type": detected_type})
     return {
-        "document_id": doc_id, "filename": filename, "raw_ocr": raw_text,
+        "filename": filename, "raw_ocr": raw_text,
         "extracted": extracted, "confidence": confidence_by_field, "field_meta": field_meta,
-        "document_type": detected_type, "image_url": f"/api/documents/{doc_id}/image", "status": status,
+        "document_type": detected_type, "status": status,
+        "review": {
+            "filename": filename, "original_name": Path(original_name or "imagem").name[:255],
+            "document_type": detected_type,
+            "mime_type": f"image/{'jpeg' if image_format == 'JPEG' else image_format.lower()}",
+            "engine": engine, "provider": provider, "model": model, "response_id": response_id,
+            "raw_ocr": raw_text, "extracted": extracted, "confidence": confidence_by_field,
+            "error_code": error_code, "prompt_version": prompt_version,
+        },
     }
 
 
@@ -266,6 +317,60 @@ async def process_document(file: UploadFile = File(...), document_type: str | No
     return await _process_image(file, document_type)
 
 
+class DocumentReview(BaseModel):
+    filename: str = Field(min_length=1, max_length=100)
+    original_name: str = Field(max_length=255)
+    document_type: str = Field(max_length=40)
+    mime_type: str = Field(max_length=40)
+    engine: str = Field(max_length=40)
+    provider: str | None = Field(default=None, max_length=40)
+    model: str | None = Field(default=None, max_length=120)
+    response_id: str | None = Field(default=None, max_length=200)
+    raw_ocr: str = Field(default="", max_length=500_000)
+    extracted: dict = Field(default_factory=dict)
+    confidence: dict = Field(default_factory=dict)
+    error_code: str | None = Field(default=None, max_length=80)
+    prompt_version: str | None = Field(default=None, max_length=80)
+
+
+@app.post("/api/documents/confirm")
+def confirm_document(review: DocumentReview):
+    """Persist extracted data only after the user explicitly confirms it."""
+    if Path(review.filename).name != review.filename or not re.fullmatch(r"[0-9a-f]{32}\.(jpg|png|webp)", review.filename):
+        raise HTTPException(422, "Identificador de documento inválido.")
+    if review.mime_type not in {"image/jpeg", "image/png", "image/webp"}:
+        raise HTTPException(422, "Formato de imagem inválido.")
+    now = datetime.now().isoformat(timespec="seconds")
+    extracted = dict(review.extracted)
+    if len(json.dumps(extracted, ensure_ascii=False)) > 500_000 or len(json.dumps(review.confidence)) > 20_000:
+        raise HTTPException(413, "Os dados extraídos excedem o limite permitido.")
+    extracted["document_type"] = review.document_type
+    with database() as con:
+        existing = con.execute("SELECT id,status,document_type FROM documents WHERE filename=?", (review.filename,)).fetchone()
+        if existing:
+            if existing["status"] != "pending_review" or existing["document_type"] != review.document_type:
+                raise HTTPException(409, "Este documento já foi confirmado ou cancelado.")
+            return {"document_id": existing["id"], "filename": review.filename}
+        cur = con.execute("""INSERT INTO documents
+            (filename,original_name,document_type,stored_path,created_at,mime_type,status,raw_ocr)
+            VALUES(?,?,?,?,?,?,?,?)""", (
+            review.filename, review.original_name, review.document_type, "", now,
+            review.mime_type, "pending_review", review.raw_ocr,
+        ))
+        doc_id = cur.lastrowid
+        con.execute("""INSERT INTO ocr_processings
+            (document_id,engine,raw_text,extracted_json,confidence_json,status,created_at,
+             provider,model,response_id,error_code,prompt_version)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            doc_id, review.engine, review.raw_ocr,
+            json.dumps(extracted, ensure_ascii=False), json.dumps(review.confidence, ensure_ascii=False),
+            "pending_review", now, review.provider, review.model, review.response_id,
+            review.error_code, review.prompt_version,
+        ))
+        _audit(con, "document", doc_id, "confirmed_for_review", {"document_type": review.document_type})
+    return {"document_id": doc_id, "filename": review.filename}
+
+
 @app.get("/api/documents/{document_id}/image")
 def document_image(document_id: int):
     with database() as con:
@@ -276,29 +381,6 @@ def document_image(document_id: int):
     if UPLOADS.resolve() not in path.parents or not path.is_file():
         raise HTTPException(404, "Imagem original não encontrada.")
     return FileResponse(path)
-
-
-@app.post("/api/migration/images/{filename}")
-async def migrate_legacy_image(filename: str, request: Request):
-    if Path(filename).name != filename or Path(filename).suffix.lower() not in EXTENSIONS.values():
-        raise HTTPException(400, "Nome ou formato de arquivo inválido.")
-    content = await request.body()
-    if not content or len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "A imagem precisa ter até 15 MB.")
-    try:
-        normalize_image(content)
-    except Exception as exc:
-        raise HTTPException(415, "Imagem inválida.") from exc
-    with database() as con:
-        documents = con.execute("SELECT id FROM documents WHERE filename=?", (filename,)).fetchall()
-        if not documents:
-            raise HTTPException(404, "Não existe documento com esse nome no banco migrado.")
-        destination = UPLOADS / filename
-        destination.write_bytes(content)
-        con.execute("UPDATE documents SET stored_path=? WHERE filename=?", (str(destination), filename))
-        for document in documents:
-            _audit(con, "document", document["id"], "image_migrated")
-    return {"ok": True, "documents": len(documents)}
 
 
 @app.post("/api/documents/{document_id}/cancel")
@@ -556,7 +638,7 @@ def monthly_reports(year: int | None = None):
     if year is not None and not 2000 <= year <= 2200:
         raise HTTPException(422, "Ano fora do intervalo permitido.")
     with database() as con:
-        optional_year_filter = "?::text IS NULL" if database.using_postgres() else "? IS NULL"
+        optional_year_filter = "?::text IS NULL" if db.using_postgres() else "? IS NULL"
         query = f"""SELECT substr(movement_date,1,7) AS month,COUNT(*) AS report_count,
             SUM(cash) cash,SUM(credit) credit,SUM(debit) debit,SUM(pix) pix,
             SUM(card_total) card_total,SUM(total_sales) total_sales,
@@ -565,6 +647,83 @@ def monthly_reports(year: int | None = None):
             GROUP BY substr(movement_date,1,7) ORDER BY month DESC"""
         rows = con.execute(query, (year, str(year) if year else None)).fetchall()
     return [dict(row) for row in rows]
+
+
+@app.get("/api/reports/{report_id:int}")
+def get_report(report_id: int):
+    with database() as con:
+        row = con.execute("SELECT * FROM cash_reports WHERE id=?", (report_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Fechamento não encontrado.")
+        result = dict(row)
+        tickets = con.execute("""SELECT ticket_number,movement_type,amount,related_ticket_number,observations
+            FROM ticket_movements WHERE report_id=? ORDER BY id""", (report_id,)).fetchall()
+    result["other_totals"] = json.loads(result.pop("other_totals_json", "{}") or "{}")
+    result["tickets"] = [dict(ticket) for ticket in tickets]
+    return result
+
+
+@app.put("/api/reports/{report_id:int}")
+def update_report(report_id: int, report: Report):
+    provided = report.model_fields_set
+    fields = report.model_dump(exclude_unset=True, exclude={"tickets", "other_totals"})
+    if "movement_date" in fields:
+        fields["movement_date"] = _normalize_date(fields["movement_date"])
+    if "deposit_date" in fields:
+        fields["deposit_date"] = _normalize_date(fields["deposit_date"])
+    now = datetime.now().isoformat(timespec="seconds")
+    with database() as con:
+        if not con.execute("SELECT id FROM cash_reports WHERE id=?", (report_id,)).fetchone():
+            raise HTTPException(404, "Fechamento não encontrado.")
+        if "agency_name" in fields:
+            agency_name = (fields["agency_name"] or "").strip()
+            if agency_name:
+                con.execute("INSERT OR IGNORE INTO agencies(name,created_at) VALUES(?,?)", (agency_name, now))
+                agency = con.execute("SELECT id FROM agencies WHERE name=?", (agency_name,)).fetchone()
+                fields["agency_name"] = agency_name
+                fields["agency_id"] = agency["id"]
+            else:
+                fields["agency_id"] = None
+        if "other_totals" in provided:
+            fields["other_totals_json"] = json.dumps(report.other_totals, ensure_ascii=False)
+        if fields:
+            assignments = ",".join(f'"{name}"=?' for name in fields)
+            con.execute(f"UPDATE cash_reports SET {assignments} WHERE id=?", (*fields.values(), report_id))
+        if "tickets" in provided:
+            seen = set()
+            normalized = []
+            for ticket in report.tickets:
+                number = _ticket_number(ticket.ticket_number)
+                if not number:
+                    raise HTTPException(422, "Cada bilhete precisa conter ao menos um número.")
+                if ticket.movement_type not in ALLOWED_MOVEMENTS and ticket.movement_type != "Não classificado":
+                    raise HTTPException(422, f"Tipo de movimentação inválido: {ticket.movement_type}.")
+                if (number, ticket.movement_type) in seen:
+                    raise HTTPException(409, f"Bilhete {number} duplicado nesta lista.")
+                seen.add((number, ticket.movement_type))
+                normalized.append((ticket, number))
+            con.execute("DELETE FROM ticket_movements WHERE report_id=?", (report_id,))
+            for ticket, number in normalized:
+                con.execute("""INSERT INTO ticket_movements
+                    (report_id,ticket_number,movement_type,amount,related_ticket_number,observations,created_at)
+                    VALUES(?,?,?,?,?,?,?)""", (report_id, number, ticket.movement_type,
+                    ticket.amount, _ticket_number(ticket.related_ticket_number or "") or None,
+                    ticket.observations, now))
+        _audit(con, "cash_report", report_id, "updated", {"fields": sorted(fields), "tickets_updated": "tickets" in provided})
+    return {"ok": True, "id": report_id}
+
+
+@app.delete("/api/reports/{report_id:int}")
+def delete_report(report_id: int):
+    with database() as con:
+        if not con.execute("SELECT id FROM cash_reports WHERE id=?", (report_id,)).fetchone():
+            raise HTTPException(404, "Fechamento não encontrado.")
+        _audit(con, "cash_report", report_id, "deleted")
+        con.execute("DELETE FROM ticket_movements WHERE report_id=?", (report_id,))
+        con.execute("UPDATE deposits SET report_id=NULL WHERE report_id=?", (report_id,))
+        con.execute("UPDATE documents SET report_id=NULL WHERE report_id=?", (report_id,))
+        con.execute("DELETE FROM cash_reports WHERE id=?", (report_id,))
+    return {"ok": True, "id": report_id}
 
 
 def _ticket_movements(start_date: str | None = None, end_date: str | None = None):
@@ -733,27 +892,34 @@ def create_backup():
     backup_dir.mkdir(exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     archive_path = backup_dir / f"controle_caixa_{stamp}.zip"
-    with tempfile.TemporaryDirectory() as tmp:
-        db_copy = Path(tmp) / "controle_caixa.db"
-        if database.using_postgres():
-            database.export_sqlite_snapshot(db_copy)
-        else:
-            with closing(sqlite3.connect(DB)) as source, closing(sqlite3.connect(db_copy)) as destination:
-                source.backup(destination)
-        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.write(db_copy, "controle_caixa.db")
-            if UPLOADS.exists():
-                for path in UPLOADS.rglob("*"):
-                    if path.is_file():
-                        archive.write(path, Path("uploads") / path.relative_to(UPLOADS))
-    return FileResponse(archive_path, media_type="application/zip", filename=archive_path.name)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_copy = Path(tmp) / "controle_caixa.db"
+            if db.using_postgres():
+                db.export_sqlite_snapshot(db_copy)
+            else:
+                with closing(sqlite3.connect(DB)) as source, closing(sqlite3.connect(db_copy)) as destination:
+                    source.backup(destination)
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.write(db_copy, "controle_caixa.db")
+                if UPLOADS.exists():
+                    for path in UPLOADS.rglob("*"):
+                        if path.is_file():
+                            archive.write(path, Path("uploads") / path.relative_to(UPLOADS))
+    except Exception:
+        archive_path.unlink(missing_ok=True)
+        raise
+    return FileResponse(archive_path, media_type="application/zip", filename=archive_path.name,
+                        background=BackgroundTask(archive_path.unlink, missing_ok=True))
 
 
 @app.get("/api/health")
 def health():
     with database() as con:
         con.execute("SELECT 1").fetchone()
-    return {"ok": True, "database": "PostgreSQL" if database.using_postgres() else DB.name, "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-            "supported_python": ["3.13", "3.15"], "tesseract_available": tesseract_available(),
-            "document_reader": os.getenv("DOCUMENT_READER", "openai").strip().lower(),
-            "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip())}
+    reader = os.getenv("DOCUMENT_READER", "gemini").strip().lower()
+    return {"ok": True, "database": "PostgreSQL" if db.using_postgres() else DB.name,
+            "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            "supported_python": ["3.13"], "tesseract_available": tesseract_available(),
+            "document_reader": reader,
+            "free_ai_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()) if reader == "gemini" else False}

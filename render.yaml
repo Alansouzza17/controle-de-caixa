@@ -1,39 +1,31 @@
-databases:
-  - name: controle-caixa-db
-    databaseName: controle_caixa
-    region: ohio
-    plan: 0.1c-256mb
-    ipAllowList: []
-
 services:
   - type: web
     name: controle-caixa-api
     runtime: python
     region: ohio
-    plan: 0.5c-512mb
-    buildCommand: pip install -r requirements.txt
+    plan: free
+    buildCommand: python -m pip install -r requirements.txt
     startCommand: python -m uvicorn app:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
-    disk:
-      name: documentos
-      mountPath: /var/data
-      sizeGB: 1
+    autoDeployTrigger: off
     envVars:
       - key: DATABASE_URL
-        fromDatabase:
-          name: controle-caixa-db
-          property: connectionString
-      - key: UPLOADS_DIR
-        value: /var/data/uploads
-      - key: DOCUMENT_READER
-        value: openai
-      - key: OPENAI_MODEL
-        value: gpt-6.2-sol
-      - key: OPENAI_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: APP_OWNER_USER_ID
         sync: false
       - key: REQUIRE_AUTH
         value: "true"
-      - key: APP_ACCESS_TOKEN
-        sync: false
       - key: CORS_ORIGINS
         sync: false
+      - key: DOCUMENT_READER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: ALLOW_PAID_AI
+        value: "false"

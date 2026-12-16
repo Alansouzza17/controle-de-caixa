@@ -80,7 +80,12 @@ def connect():
         from psycopg.rows import dict_row
         if database_url.startswith("postgres://"):
             database_url = "postgresql://" + database_url.removeprefix("postgres://")
-        return _PostgresConnection(psycopg.connect(database_url, row_factory=dict_row, connect_timeout=15))
+        return _PostgresConnection(psycopg.connect(
+            database_url,
+            row_factory=dict_row,
+            connect_timeout=15,
+            sslmode=os.getenv("DATABASE_SSLMODE", "require"),
+        ))
     con = sqlite3.connect(DB_PATH, timeout=15)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
@@ -113,7 +118,7 @@ def _add_columns(con: sqlite3.Connection, table: str, columns: dict[str, str]) -
             con.execute(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {declaration}')
 
 
-def init_db() -> None:
+def init_db(legacy_data_migrations: bool = True) -> None:
     """Create new tables and add columns without dropping or rewriting old data."""
     with database() as con:
         schema = """
@@ -233,20 +238,21 @@ def init_db() -> None:
             "observations": "TEXT", "created_at": "TEXT",
         })
         con.execute("CREATE INDEX IF NOT EXISTS idx_cash_reports_agency ON cash_reports(agency_id)")
-        con.execute("""INSERT OR IGNORE INTO agencies(name,created_at)
-            SELECT DISTINCT agency_name,COALESCE(created_at,CURRENT_TIMESTAMP)
-            FROM cash_reports WHERE agency_name IS NOT NULL AND TRIM(agency_name)<>''""")
-        con.execute("""UPDATE cash_reports SET agency_id=(
-            SELECT id FROM agencies WHERE agencies.name=cash_reports.agency_name)
-            WHERE agency_id IS NULL AND agency_name IS NOT NULL""")
-        # Bring legacy deposit values into the dedicated table exactly once.
-        # The original columns remain untouched for backward compatibility.
-        con.execute("""INSERT INTO deposits(report_id,deposit_date,amount,notes,created_at)
-            SELECT r.id,r.deposit_date,r.deposit_amount,r.deposit_notes,
-                   COALESCE(r.created_at,CURRENT_TIMESTAMP)
-            FROM cash_reports r
-            WHERE r.deposit_amount IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM deposits d WHERE d.report_id=r.id)""")
+        if legacy_data_migrations:
+            con.execute("""INSERT OR IGNORE INTO agencies(name,created_at)
+                SELECT DISTINCT agency_name,COALESCE(created_at,CURRENT_TIMESTAMP)
+                FROM cash_reports WHERE agency_name IS NOT NULL AND TRIM(agency_name)<>''""")
+            con.execute("""UPDATE cash_reports SET agency_id=(
+                SELECT id FROM agencies WHERE agencies.name=cash_reports.agency_name)
+                WHERE agency_id IS NULL AND agency_name IS NOT NULL""")
+            # Bring legacy deposit values into the dedicated table exactly once.
+            # The original columns remain untouched for backward compatibility.
+            con.execute("""INSERT INTO deposits(report_id,deposit_date,amount,notes,created_at)
+                SELECT r.id,r.deposit_date,r.deposit_amount,r.deposit_notes,
+                       COALESCE(r.created_at,CURRENT_TIMESTAMP)
+                FROM cash_reports r
+                WHERE r.deposit_amount IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM deposits d WHERE d.report_id=r.id)""")
 
 
 def export_sqlite_snapshot(destination: Path) -> None:
