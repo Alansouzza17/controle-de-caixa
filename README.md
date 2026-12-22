@@ -92,20 +92,31 @@ $env:DATABASE_URL = "postgresql://..."
 | `ALLOW_PAID_AI` | `false`; OpenAI não é chamada sem mudar explicitamente para `true` |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | Somente se habilitar conscientemente a integração paga |
 
-### Vercel (frontend)
+### Vercel com FastAPI e frontend na mesma origem
 
 | Variável | Uso |
 | --- | --- |
-| `API_BASE_URL` | Origem HTTPS da API Render, sem caminho |
+| `DATABASE_URL` | Conexão PostgreSQL do Supabase com TLS |
+| `SUPABASE_URL` | URL do projeto Supabase |
+| `SUPABASE_ANON_KEY` | Chave pública do projeto Supabase |
+| `APP_OWNER_USER_ID` | UUID do usuário autorizado no Supabase Auth |
+| `GEMINI_API_KEY` | Chave Gemini usada somente no servidor |
+| `DOCUMENT_READER` | `gemini` |
+| `GEMINI_MODEL` | Modelo Gemini disponível na sua conta |
+| `ALLOW_PAID_AI` | `false` |
+| `CORS_ORIGINS` | Origens externas autorizadas, caso necessárias |
 
-O build falha se `API_BASE_URL` estiver vazia ou não usar HTTPS. Nenhuma chave de IA ou segredo do banco é colocado no frontend.
+O preset FastAPI usa `app.py` como entrada e atende a interface e as rotas `/api` no mesmo domínio. A autenticação e o PostgreSQL são obrigatórios na Vercel. Não é necessário definir `API_BASE_URL` nesse modo. Chaves de IA e do banco ficam no servidor.
 
-## Configuração dos serviços (sem publicar automaticamente)
+O limite de imagem na Vercel é 4 MB para respeitar o limite de corpo das Functions. O processamento usa memória. O download de backup também está sujeito ao limite de resposta da plataforma.
+
+## Configuração dos serviços
 
 1. **Supabase:** crie um projeto Free sem selecionar upgrade ou extras pagos. No SQL Editor execute a migration inicial. Copie a connection string PostgreSQL de conexão externa (use o pooler Supavisor apropriado à sua rede/IPv4, com TLS). Crie manualmente a conta de acesso em Authentication → Users; copie seu UUID. Free inclui 500 MB de banco, 5 GB de saída, 50 mil MAUs e até dois projetos ativos, sujeito às condições atuais do plano.
 2. **Render:** importe o Blueprint `render.yaml` pela branch `codex/render-vercel`; o serviço está configurado como Free e com `autoDeployTrigger: off`. Não crie Postgres nem disco no Render. Preencha as variáveis listadas acima. Use URL, anon key e UUID da conta Supabase, além da string de conexão. Escolha uma chave/modelo Gemini apenas se a conta mostrar faixa gratuita ativa. Não habilite método de pagamento ou upgrade.
-3. **Vercel:** importe a mesma branch como projeto estático. Defina `API_BASE_URL` como a URL HTTPS do serviço Render e publique o frontend. Depois de obter o domínio Vercel, configure `CORS_ORIGINS` com essa origem exata, sem `*` (por exemplo `https://seu-projeto.vercel.app`).
-4. **Inicialização:** a aplicação cria/atualiza o esquema idempotentemente no início. Para migrar dados existentes, configure a URL PostgreSQL na máquina local e execute o comando acima antes de apontar o frontend ao novo serviço.
+3. **Vercel:** importe a branch `codex/render-vercel`, selecione FastAPI e use a raiz do repositório. Em Settings → Build and Deployment, remova comandos de build, instalação e diretório de saída personalizados da configuração estática anterior. Cadastre as variáveis da tabela acima em Production e faça um novo deploy. Verifique `/api/health`, o login e a interface em `/`.
+4. **Frontend separado com Render:** se preferir manter a API no Render, o script `node scripts/build_vercel.mjs` ainda gera o frontend estático com `API_BASE_URL` HTTPS. Nesse modo, configure o projeto Vercel para executar esse script e usar `dist` como saída. No Render, libere em `CORS_ORIGINS` a origem exata do frontend.
+5. **Inicialização:** a aplicação cria e atualiza o esquema de forma aditiva. Para migrar dados existentes, configure a URL PostgreSQL na máquina local e execute o comando acima antes de apontar o frontend ao novo serviço.
 
 Não publique o `.env`, não compartilhe connection strings e não coloque chaves no Vercel. O Render Free dorme após inatividade e usa filesystem efêmero; dados permanentes ficam apenas no Supabase. Exceder limites gratuitos pode suspender o serviço ou impedir builds. Não foi configurado nenhum serviço externo nesta branch.
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 import os
 import re
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterator
 
@@ -84,6 +84,7 @@ def connect():
             database_url,
             row_factory=dict_row,
             connect_timeout=15,
+            prepare_threshold=None,
             sslmode=os.getenv("DATABASE_SSLMODE", "require"),
         ))
     con = sqlite3.connect(DB_PATH, timeout=15)
@@ -121,6 +122,9 @@ def _add_columns(con: sqlite3.Connection, table: str, columns: dict[str, str]) -
 def init_db(legacy_data_migrations: bool = True) -> None:
     """Create new tables and add columns without dropping or rewriting old data."""
     with database() as con:
+        if getattr(con, "is_postgres", False):
+            # Serialize schema initialization across concurrent serverless instances.
+            con.execute("SELECT pg_advisory_xact_lock(732160042)")
         schema = """
         CREATE TABLE IF NOT EXISTS cash_reports (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -255,11 +259,12 @@ def init_db(legacy_data_migrations: bool = True) -> None:
                   AND NOT EXISTS (SELECT 1 FROM deposits d WHERE d.report_id=r.id)""")
 
 
-def export_sqlite_snapshot(destination: Path) -> None:
+def export_sqlite_snapshot(destination: Path | sqlite3.Connection) -> None:
     """Write a portable SQLite snapshot from the active database backend."""
     tables = ("agencies", "cash_reports", "documents", "ticket_movements",
               "document_ticket_movements", "deposits", "ocr_processings", "audit_log")
-    with database() as source, sqlite3.connect(destination) as target:
+    target_context = nullcontext(destination) if isinstance(destination, sqlite3.Connection) else closing(sqlite3.connect(destination))
+    with database() as source, target_context as target:
         target.execute("PRAGMA foreign_keys=OFF")
         for table in tables:
             if getattr(source, "is_postgres", False):
