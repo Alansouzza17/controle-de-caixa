@@ -2,21 +2,22 @@ let uploadedName = null;
 let documentId = null;
 let documentType = null;
 let rawOcr = "";
-let previewObjectUrl = null;
 let documentReview = null;
 let editingReportId = null;
 const $ = s => document.querySelector(s);
 const API_BASE_URL = String(window.API_BASE_URL || "").replace(/\/+$/, "");
 const apiUrl = path => `${API_BASE_URL}${path}`;
+const uploadHint = $(".upload small");
+if (uploadHint) uploadHint.textContent = `JPG, PNG ou WEBP · até ${(window.MAX_UPLOAD_BYTES || 15 * 1024 * 1024) / 1024 / 1024} MB`;
 const apiFetch = (path, options = {}) => {
   const headers = {...(options.headers || {})};
   const token = sessionStorage.getItem("app_access_token");
   if (token) headers.Authorization = `Bearer ${token}`;
   return fetch(apiUrl(path), {...options, headers});
 };
-$("#connectionStatus").textContent = API_BASE_URL ? "● Conectado ao servidor online" : "● Servidor local";
+$("#connectionStatus").textContent = (API_BASE_URL || window.AUTH_REQUIRED) ? "● Servidor online" : "● Servidor local";
 
-if (API_BASE_URL) {
+if (API_BASE_URL || window.AUTH_REQUIRED) {
   const dialog = $("#authDialog");
   dialog.showModal();
   $("#authForm").addEventListener("submit", async event => {
@@ -60,6 +61,11 @@ $("#photo").addEventListener("change", async event => {
   if (!file) return;
   const typeChoice = $("#documentType").value;
   resetDocument();
+  const maxBytes = window.MAX_UPLOAD_BYTES || 15 * 1024 * 1024;
+  if (file.size > maxBytes) {
+    $("#uploadStatus").textContent = `Imagem maior que ${maxBytes / 1024 / 1024} MB.`;
+    return;
+  }
   $("#uploadStatus").textContent = "Enviando imagem para análise…";
   const form = new FormData();
   form.append("file", file);
@@ -76,10 +82,6 @@ $("#photo").addEventListener("change", async event => {
     $("#rawOcr").textContent = rawOcr || "Não foi possível reconhecer texto automaticamente.";
     $("#uploadStatus").textContent = `${result.status}\nTipo identificado: ${documentType}. Confira os campos antes de salvar.`;
     $("#documentType").value = documentType;
-    if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-    previewObjectUrl = URL.createObjectURL(file);
-    $("#imagePreview").src = previewObjectUrl;
-    $("#imagePreview").classList.remove("hidden");
     $("#cancelDocument").disabled = false;
     prefillFields(result.extracted || {}, result.confidence || {});
     renderFieldReview(result.confidence || {}, result.field_meta || {});
@@ -184,7 +186,7 @@ $("#reportForm").addEventListener("submit", async event => {
   }
   if (documentReview) {
     data.source_image = uploadedName;
-    data.raw_ocr = rawOcr;
+    data.raw_ocr = null;
   } else if (!editingReportId) {
     data.source_image = null;
     data.raw_ocr = null;
@@ -218,8 +220,6 @@ $("#reportForm").addEventListener("submit", async event => {
 function resetDocument() {
   uploadedName = null; documentId = null; documentType = null; rawOcr = ""; documentReview = null;
   $("#photo").value = ""; $("#cancelDocument").disabled = true;
-  if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-  previewObjectUrl = null;
   $("#imagePreview").removeAttribute("src"); $("#imagePreview").classList.add("hidden");
   $("#rawOcr").textContent = "Ainda não há texto reconhecido.";
   $("#fieldReview").textContent = "";
@@ -405,7 +405,7 @@ $("#exportStart").addEventListener("change", updateExportLink);
 $("#exportEnd").addEventListener("change", updateExportLink);
 for (const selector of ["#exportHistoryCsv", "#exportCsv", "#exportTicketsCsv", "#exportXlsx"]) {
   $(selector).addEventListener("click", async event => {
-    if (!API_BASE_URL) return;
+    if (!API_BASE_URL && !window.AUTH_REQUIRED) return;
     event.preventDefault();
     const link = event.currentTarget;
     try {
@@ -420,16 +420,16 @@ for (const selector of ["#exportHistoryCsv", "#exportCsv", "#exportTicketsCsv", 
 }
 $("#printReports").addEventListener("click", () => { switchTab("historico"); setTimeout(() => window.print(), 100); });
 $("#createBackup").addEventListener("click", async () => {
-  $("#backupStatus").textContent = "Criando cópia do banco e das imagens…";
+  $("#backupStatus").textContent = "Preparando cópia para download…";
   try {
     const response = await apiFetch("/api/backup", {method:"POST"});
     if (!response.ok) { const message = await response.json(); throw new Error(message.detail || "Falha ao criar backup"); }
     const blob = await response.blob();
     const name = response.headers.get("content-disposition")?.match(/filename=([^;]+)/i)?.[1] || "backup_controle_caixa.zip";
     const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = name.replaceAll('"', ""); link.click(); URL.revokeObjectURL(link.href);
-    $("#backupStatus").textContent = "Backup criado e baixado. Uma cópia também ficou na pasta backups do projeto.";
+    $("#backupStatus").textContent = "Backup enviado para download.";
   } catch (error) { $("#backupStatus").textContent = error.message; }
 });
 
 updateExportLink();
-loadDashboard();
+if (!API_BASE_URL && !window.AUTH_REQUIRED) loadDashboard();

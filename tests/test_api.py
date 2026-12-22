@@ -196,6 +196,11 @@ class ReportAndDepositApiTests(unittest.TestCase):
         with database.database() as con:
             self.assertEqual(con.execute("SELECT COUNT(*) FROM documents").fetchone()[0], 0)
         confirmed = app_module.confirm_document(app_module.DocumentReview(**document["review"]))
+        with database.database() as con:
+            processing = con.execute("SELECT raw_text,extracted_json FROM ocr_processings WHERE document_id=?",
+                                     (confirmed["document_id"],)).fetchone()
+        self.assertEqual(processing["raw_text"], "")
+        self.assertEqual(processing["extracted_json"], "{}")
         saved = self.create_report(source_image=document["filename"], raw_ocr=document["raw_ocr"])
         self.assertEqual(saved["id"], 1)
         with self.assertRaises(HTTPException) as error:
@@ -299,10 +304,13 @@ class ReportAndDepositApiTests(unittest.TestCase):
         self.create_report()
         (self.uploads / "original.png").write_bytes(b"original-image")
         response = app_module.create_backup()
-        self.assertTrue(Path(response.path).is_file())
-        with zipfile.ZipFile(response.path) as archive:
+        self.assertFalse((Path(self.tmp.name) / "backups").exists())
+        with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
             self.assertIn("controle_caixa.db", archive.namelist())
             self.assertIn("uploads/original.png", archive.namelist())
+            with closing(sqlite3.connect(":memory:")) as snapshot:
+                snapshot.deserialize(archive.read("controle_caixa.db"))
+                self.assertEqual(snapshot.execute("SELECT COUNT(*) FROM cash_reports").fetchone()[0], 1)
 
 
 if __name__ == "__main__":

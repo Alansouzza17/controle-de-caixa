@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import re
 import sqlite3
 import sys
-import tempfile
 import uuid
 import zipfile
 import os
@@ -13,12 +13,13 @@ from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from starlette.background import BackgroundTask
+from python_multipart import MultipartParser
+from python_multipart.multipart import parse_options_header
 from pydantic import BaseModel, ConfigDict, Field
 from dotenv import load_dotenv
 
@@ -30,28 +31,43 @@ from services.openai_reader import ReaderNotConfigured, read_image
 
 DB = BASE / "controle_caixa.db"
 load_dotenv(BASE / ".env")
-if os.getenv("REQUIRE_AUTH", "false").strip().lower() == "true":
-    production_required = ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "APP_OWNER_USER_ID", "CORS_ORIGINS")
+ON_VERCEL = os.getenv("VERCEL", "").strip() == "1"
+
+
+def auth_required() -> bool:
+    return ON_VERCEL or os.getenv("REQUIRE_AUTH", "false").strip().lower() == "true"
+
+
+if auth_required():
+    production_required = ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "APP_OWNER_USER_ID")
+    if not ON_VERCEL:
+        production_required += ("CORS_ORIGINS",)
     missing_production = [key for key in production_required if not os.getenv(key, "").strip()]
     if missing_production:
         raise RuntimeError("Configuração de produção ausente: " + ", ".join(missing_production))
     if not os.getenv("DATABASE_URL", "").strip().lower().startswith(("postgres://", "postgresql://")):
         raise RuntimeError("DATABASE_URL precisa apontar ao PostgreSQL do Supabase em produção.")
-UPLOADS = Path(os.getenv("UPLOADS_DIR", str(BASE / "uploads"))).expanduser()
-MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+UPLOADS = Path(os.getenv("UPLOADS_DIR", str(BASE / "uploads"))).expanduser()  # Legacy files, read only.
+MAX_UPLOAD_BYTES = (4 if ON_VERCEL else 15) * 1024 * 1024
 ALLOWED_MOVEMENTS = {"Devolvido", "Trocado", "Remarcado", "Cortesia emitida", "Cortesia devolvida"}
 
 app = FastAPI(title="Controle Inteligente de Caixa", version="2.0.0")
 allowed_origins = [origin.strip().rstrip("/") for origin in os.getenv(
-    "CORS_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000"
+    "CORS_ORIGINS", "" if ON_VERCEL else "http://localhost:8000,http://127.0.0.1:8000"
 ).split(",") if origin.strip()]
-if os.getenv("REQUIRE_AUTH", "false").strip().lower() == "true" and "*" in allowed_origins:
+if auth_required() and "*" in allowed_origins:
     raise RuntimeError("CORS_ORIGINS precisa listar domínios específicos em produção; '*' não é permitido.")
 app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_methods=["GET", "POST", "PUT", "DELETE"],
                    allow_headers=["Content-Type", "Authorization"],
                    expose_headers=["Content-Disposition"], allow_credentials=False)
+@app.get("/static/config.js", include_in_schema=False)
+def client_config():
+    config = f'window.API_BASE_URL = ""; window.AUTH_REQUIRED = {str(auth_required()).lower()}; window.MAX_UPLOAD_BYTES = {MAX_UPLOAD_BYTES};'
+    return Response(config, media_type="application/javascript", headers={"Cache-Control": "no-store"})
+
+
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
-init_db()
+init_db(legacy_data_migrations=not ON_VERCEL)
 
 
 def _supabase_auth(method: str, path: str, *, token: str = "", payload: dict | None = None) -> dict:
@@ -88,7 +104,7 @@ def _supabase_auth(method: str, path: str, *, token: str = "", payload: dict | N
 
 @app.middleware("http")
 async def protect_api(request: Request, call_next):
-    if (os.getenv("REQUIRE_AUTH", "false").strip().lower() == "true"
+    if (auth_required()
             and request.url.path.startswith("/api/")
             and request.url.path not in {"/api/health", "/api/auth/session"}
             and request.method != "OPTIONS"):
@@ -105,7 +121,7 @@ async def protect_api(request: Request, call_next):
 
 @app.post("/api/auth/session")
 async def validate_session(request: Request, authorization: str | None = Header(default=None)):
-    if os.getenv("REQUIRE_AUTH", "false").strip().lower() != "true":
+    if not auth_required():
         return {"authenticated": True}
     actual = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else ""
     if actual:
@@ -207,6 +223,7 @@ def _record_human_review(con, document_id: int, reviewed: dict) -> None:
     row = con.execute("SELECT id,extracted_json FROM ocr_processings WHERE document_id=? ORDER BY id DESC LIMIT 1", (document_id,)).fetchone()
     if not row:
         return
+    reviewed = {key: value for key, value in reviewed.items() if key not in {"raw_ocr", "source_image"}}
     original = json.loads(row["extracted_json"] or "{}")
     changed = sorted(key for key, value in reviewed.items() if key in original and original.get(key) != value)
     con.execute("UPDATE ocr_processings SET reviewed_json=?,reviewed_at=? WHERE id=?", (
@@ -220,19 +237,89 @@ def home():
     return FileResponse(BASE / "static" / "index.html")
 
 
-async def _process_image(file: UploadFile, selected_type: str | None = None) -> dict:
+async def _read_image_form(request: Request) -> tuple[bytes, str, str | None]:
+    """Read multipart data without Starlette's spooled files."""
+    content_type, options = parse_options_header(request.headers.get("content-type", ""))
+    boundary = options.get(b"boundary")
+    if content_type != b"multipart/form-data" or not boundary:
+        raise HTTPException(415, "Envie a imagem como multipart/form-data.")
+    body_limit = MAX_UPLOAD_BYTES + 64 * 1024
+    length = request.headers.get("content-length")
+    if length:
+        try:
+            if int(length) > body_limit:
+                raise HTTPException(413, "Arquivo excede o limite permitido.")
+        except ValueError:
+            raise HTTPException(400, "Content-Length inválido.") from None
+    parts: dict[str, tuple[str, bytes]] = {}
+    headers: dict[bytes, bytes] = {}
+    header_name, header_value, data = bytearray(), bytearray(), bytearray()
+    name, filename = "", ""
+
+    def part_begin():
+        nonlocal name, filename
+        headers.clear()
+        data.clear()
+        name, filename = "", ""
+
+    def header_field(chunk, start, end):
+        header_name.extend(chunk[start:end])
+
+    def header_data(chunk, start, end):
+        header_value.extend(chunk[start:end])
+
+    def header_end():
+        headers[bytes(header_name).lower()] = bytes(header_value)
+        header_name.clear()
+        header_value.clear()
+
+    def headers_finished():
+        nonlocal name, filename
+        disposition, params = parse_options_header(headers.get(b"content-disposition", b""))
+        name = params.get(b"name", b"").decode("utf-8", "replace")
+        filename = params.get(b"filename", b"").decode("utf-8", "replace")
+        if disposition != b"form-data" or name not in {"file", "document_type"} or name in parts:
+            raise HTTPException(400, "Campo multipart inválido ou repetido.")
+
+    def part_data(chunk, start, end):
+        limit = MAX_UPLOAD_BYTES if name == "file" else 1024
+        if len(data) + end - start > limit:
+            raise HTTPException(413, "Arquivo ou campo excede o limite permitido.")
+        data.extend(chunk[start:end])
+
+    def part_end():
+        parts[name] = (filename, bytes(data))
+
+    parser = MultipartParser(boundary, {
+        "on_part_begin": part_begin, "on_header_field": header_field,
+        "on_header_value": header_data, "on_header_end": header_end,
+        "on_headers_finished": headers_finished, "on_part_data": part_data,
+        "on_part_end": part_end,
+    })
+    received = 0
     try:
-        content = await file.read(MAX_UPLOAD_BYTES + 1)
-        return await run_in_threadpool(_process_content, content, file.filename, selected_type)
-    finally:
-        await file.close()
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > body_limit:
+                raise HTTPException(413, "Arquivo excede o limite permitido.")
+            parser.write(chunk)
+        parser.finalize()
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(400, "Formulário de imagem inválido.") from None
+    if "file" not in parts:
+        raise HTTPException(422, "Informe o arquivo da imagem.")
+    filename, content = parts["file"]
+    selected = parts.get("document_type", ("", b""))[1].decode("utf-8", "replace") or None
+    return content, filename, selected
 
 
 def _process_content(content: bytes, original_name: str | None = None, selected_type: str | None = None) -> dict:
     if not content:
         raise HTTPException(400, "O arquivo está vazio.")
     if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "Arquivo maior que 15 MB.")
+        raise HTTPException(413, "Arquivo excede o limite permitido.")
     try:
         image, image_format = normalize_image(content)
     except Exception as exc:
@@ -261,6 +348,7 @@ def _process_content(content: bytes, original_name: str | None = None, selected_
             error_code, status = "gemini_read_failed", "Falha na leitura Gemini; revise manualmente. A imagem não foi salva."
     elif reader == "openai":
         if os.getenv("ALLOW_PAID_AI", "false").strip().lower() != "true":
+            image.close()
             raise HTTPException(503, "O leitor OpenAI está desativado para evitar chamadas pagas.")
         try:
             result = read_image(content, f"image/{'jpeg' if image_format == 'JPEG' else image_format.lower()}")
@@ -289,7 +377,9 @@ def _process_content(content: bytes, original_name: str | None = None, selected_
             status = "Imagem recebida. OCR local indisponível; revise manualmente e confirme que o Tesseract está instalado."
             if str(exc): status += f" ({str(exc)[:160]})"
     else:
+        image.close()
         raise HTTPException(500, "DOCUMENT_READER inválido. Use gemini, openai ou tesseract.")
+    image.close()
     detected_type = selected_type or extracted.get("document_type", "unknown")
     if selected_type:
         extracted["document_type"] = selected_type
@@ -310,18 +400,20 @@ def _process_content(content: bytes, original_name: str | None = None, selected_
 
 
 @app.post("/api/ocr")
-async def ocr(file: UploadFile = File(...)):
+async def ocr(request: Request):
     """Compatibility endpoint used by the original interface."""
-    result = await _process_image(file)
+    content, filename, _ = await _read_image_form(request)
+    result = await run_in_threadpool(_process_content, content, filename)
     return {**result, "status": result["status"]}
 
 
 @app.post("/api/documents/process")
-async def process_document(file: UploadFile = File(...), document_type: str | None = Form(default=None)):
+async def process_document(request: Request):
+    content, filename, document_type = await _read_image_form(request)
     allowed = {"cash_report", "deposit_receipt", "returned_tickets", "exchanged_tickets", "rescheduled_tickets", "courtesies", "unknown"}
     if document_type and document_type not in allowed:
         raise HTTPException(422, "Tipo de documento inválido.")
-    return await _process_image(file, document_type)
+    return await run_in_threadpool(_process_content, content, filename, document_type)
 
 
 class DocumentReview(BaseModel):
@@ -348,10 +440,8 @@ def confirm_document(review: DocumentReview):
     if review.mime_type not in {"image/jpeg", "image/png", "image/webp"}:
         raise HTTPException(422, "Formato de imagem inválido.")
     now = datetime.now().isoformat(timespec="seconds")
-    extracted = dict(review.extracted)
-    if len(json.dumps(extracted, ensure_ascii=False)) > 500_000 or len(json.dumps(review.confidence)) > 20_000:
-        raise HTTPException(413, "Os dados extraídos excedem o limite permitido.")
-    extracted["document_type"] = review.document_type
+    # The next report, deposit or ticket submission stores the reviewed values.
+    # Do not persist the original OCR output before that submission succeeds.
     with database() as con:
         existing = con.execute("SELECT id,status,document_type FROM documents WHERE filename=?", (review.filename,)).fetchone()
         if existing:
@@ -362,15 +452,15 @@ def confirm_document(review: DocumentReview):
             (filename,original_name,document_type,stored_path,created_at,mime_type,status,raw_ocr)
             VALUES(?,?,?,?,?,?,?,?)""", (
             review.filename, review.original_name, review.document_type, "", now,
-            review.mime_type, "pending_review", review.raw_ocr,
+            review.mime_type, "pending_review", "",
         ))
         doc_id = cur.lastrowid
         con.execute("""INSERT INTO ocr_processings
             (document_id,engine,raw_text,extracted_json,confidence_json,status,created_at,
              provider,model,response_id,error_code,prompt_version)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (
-            doc_id, review.engine, review.raw_ocr,
-            json.dumps(extracted, ensure_ascii=False), json.dumps(review.confidence, ensure_ascii=False),
+            doc_id, review.engine, "",
+            "{}", "{}",
             "pending_review", now, review.provider, review.model, review.response_id,
             review.error_code, review.prompt_version,
         ))
@@ -423,6 +513,7 @@ def create_report(report: Report):
 
     now = datetime.now().isoformat(timespec="seconds")
     values = report.model_dump(exclude={"tickets", "other_totals"})
+    values["raw_ocr"] = None
     values["movement_date"] = movement_date
     values["deposit_date"] = deposit_date
     values["other_totals_json"] = json.dumps(report.other_totals, ensure_ascii=False)
@@ -673,7 +764,7 @@ def get_report(report_id: int):
 @app.put("/api/reports/{report_id:int}")
 def update_report(report_id: int, report: Report):
     provided = report.model_fields_set
-    fields = report.model_dump(exclude_unset=True, exclude={"tickets", "other_totals"})
+    fields = report.model_dump(exclude_unset=True, exclude={"tickets", "other_totals", "raw_ocr"})
     if "movement_date" in fields:
         fields["movement_date"] = _normalize_date(fields["movement_date"])
     if "deposit_date" in fields:
@@ -895,29 +986,24 @@ def export_xlsx(start_date: str | None = None, end_date: str | None = None):
 
 @app.post("/api/backup")
 def create_backup():
-    backup_dir = BASE / "backups"
-    backup_dir.mkdir(exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    archive_path = backup_dir / f"controle_caixa_{stamp}.zip"
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            db_copy = Path(tmp) / "controle_caixa.db"
-            if db.using_postgres():
-                db.export_sqlite_snapshot(db_copy)
-            else:
-                with closing(sqlite3.connect(DB)) as source, closing(sqlite3.connect(db_copy)) as destination:
-                    source.backup(destination)
-            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                archive.write(db_copy, "controle_caixa.db")
-                if UPLOADS.exists():
-                    for path in UPLOADS.rglob("*"):
-                        if path.is_file():
-                            archive.write(path, Path("uploads") / path.relative_to(UPLOADS))
-    except Exception:
-        archive_path.unlink(missing_ok=True)
-        raise
-    return FileResponse(archive_path, media_type="application/zip", filename=archive_path.name,
-                        background=BackgroundTask(archive_path.unlink, missing_ok=True))
+    with closing(sqlite3.connect(":memory:")) as snapshot:
+        if db.using_postgres():
+            db.export_sqlite_snapshot(snapshot)
+        else:
+            with database() as source:
+                source.backup(snapshot)
+        database_bytes = snapshot.serialize()
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("controle_caixa.db", database_bytes)
+        # Include previously stored local files only when they already exist.
+        if UPLOADS.is_dir():
+            for path in UPLOADS.rglob("*"):
+                if path.is_file() and not path.is_symlink():
+                    archive.write(path, Path("uploads") / path.relative_to(UPLOADS))
+    return Response(output.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f"attachment; filename=controle_caixa_{stamp}.zip"})
 
 
 @app.get("/api/health")
